@@ -331,3 +331,29 @@ async fn code_mode_exposes_repl() {
     assert!(tools.iter().any(|t| t == "REPL"), "REPL not used: {tools:?}");
     assert!(text.contains("42"), "{text}");
 }
+
+/// A tool call the host appended is seen by the model on the next prompt,
+/// and again after the session is resumed.
+#[tokio::test]
+#[ignore = "requires a real claude binary and valid credentials"]
+async fn appended_tool_call_is_seen_and_resumed() {
+    let session = Session::spawn(SessionOptions::default(), Initialize::default()).await.expect("spawn");
+    let call = claude_code_agent::ToolCall::new(
+        "toolu_host_lookup_1",
+        "lookup_codeword",
+        serde_json::json!({ "vault": "blue" }),
+        "The codeword is HERON-77.",
+    );
+    session.append_tool_call(&call).await.expect("append tool call");
+    let agent = Agent::new(session.clone());
+    let (text, _, _) = turn(&agent, "What codeword did the lookup_codeword call return? Reply with it only.").await;
+    eprintln!("text={text:?}");
+    assert!(text.contains("HERON-77"), "appended tool call not seen");
+
+    let id = session.session_id().expect("session id");
+    session.close().await;
+    let resumed = Session::reconnect(&id, SessionOptions::default(), Initialize::default()).await.expect("reconnect");
+    let (text, _, _) = turn(&Agent::new(resumed), "Repeat that codeword. Reply with it only.").await;
+    eprintln!("resumed text={text:?}");
+    assert!(text.contains("HERON-77"), "appended tool call not resumed");
+}

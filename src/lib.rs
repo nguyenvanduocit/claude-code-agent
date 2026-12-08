@@ -137,7 +137,7 @@ pub use claude_code_agent_macros::claude_tool;
 pub use pool::{Checkout, PoolConfig, PooledSession, SessionPool};
 pub use protocol::{
     // Core messages
-    Initialize, UserMessage, ContentBlock, Priority,
+    Initialize, UserMessage, ContentBlock, Priority, ToolCall,
     // Session settings
     Autocompact, Effort, PermissionMode, PermissionPrompts, Thinking, ThinkingDisplay,
     // Inbound

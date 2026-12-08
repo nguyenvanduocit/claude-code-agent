@@ -60,6 +60,9 @@ pub enum SessionError {
     /// The session was closed, or stdin is gone.
     #[error("session closed")]
     Closed,
+    /// A turn is running; the conversation can only be appended to between turns.
+    #[error("a turn is running")]
+    Busy,
     /// The CLI answered a control request with an error.
     #[error("control request `{subtype}` failed: {error}")]
     ControlError {
@@ -1233,6 +1236,42 @@ impl Session {
         self.send(message).await?;
         counted.0 = None;
         Ok(())
+    }
+
+    /// Append `message` to the conversation without starting a turn
+    /// (`UserMessage::context_only`); the model sees it on the next prompt
+    /// and a resumed session keeps it. Waits until the CLI has taken it in.
+    /// Fails with `SessionError::Busy` while a turn runs, since the CLI
+    /// would queue it behind that turn. The CLI ends it with an empty
+    /// `result` (`num_turns: 0`), which an `Agent::watch` stream reports as
+    /// `AgentEvent::Done`.
+    pub async fn append(&self, message: crate::protocol::UserMessage) -> Result<()> {
+        if self.is_busy() {
+            return Err(SessionError::Busy);
+        }
+        let message = message.context_only();
+        let mut frames = self.subscribe();
+        self.send_prompt(&message).await?;
+        while let Some(frame) = frames.recv().await {
+            if let InboundMessage::Result(result) = &*frame
+                && result.answers(&message.uuid)
+            {
+                return Ok(());
+            }
+        }
+        Err(self.dead_error().await)
+    }
+
+    /// Append a tool call the host made itself, and its result, as if the
+    /// model had made it: an assistant `tool_use` block, then a user
+    /// `tool_result` block with the same id. The model sees the pair on the
+    /// next prompt. Fails with `SessionError::Busy` while a turn runs.
+    pub async fn append_tool_call(&self, call: &crate::protocol::ToolCall) -> Result<()> {
+        if self.is_busy() {
+            return Err(SessionError::Busy);
+        }
+        self.send(&call.request()).await?;
+        self.append(call.result()).await
     }
 
     /// Whether the subprocess is still running.

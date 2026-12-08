@@ -13,6 +13,9 @@
 //!   and a control request times out even when stdin is full.
 //! - Control requests fail fast once the CLI exits, even while a process it
 //!   started holds stdout open.
+//! - `append_tool_call` writes the `tool_use` frame, then a context-only
+//!   `tool_result` with the same id, returns once the CLI's empty `result`
+//!   answers it, and is refused while a turn runs.
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +40,7 @@ fn main() {
             std::thread::sleep(Duration::from_secs(600));
         }
         Ok("held_cli") => held_cli(),
+        Ok("append_cli") => append_cli(),
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
         _ => {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -46,6 +50,7 @@ fn main() {
             rt.block_on(mcp_cancel_stays_in_its_session());
             rt.block_on(hung_cli_does_not_wedge_the_session());
             rt.block_on(exit_fails_requests_while_stdout_is_held());
+            rt.block_on(append_tool_call_pairs_and_waits());
         }
     }
 }
@@ -164,6 +169,25 @@ fn held_cli() {
     let child = sleeper().spawn().unwrap();
     std::fs::write(std::env::var(PID_FILE).unwrap(), child.id().to_string()).unwrap();
     std::thread::sleep(Duration::from_millis(1000));
+}
+
+/// Write every frame after the handshake to `PID_FILE`, one per line. End a
+/// context-only user message with an empty `result`, as the CLI does; leave
+/// a prompt that starts a turn unanswered.
+fn append_cli() {
+    handshake();
+    let file = std::env::var(PID_FILE).unwrap();
+    let mut seen = String::new();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        seen.push_str(&line);
+        seen.push('\n');
+        std::fs::write(&file, &seen).unwrap();
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if msg["type"] == "user" && msg["shouldQuery"] == false {
+            emit(&serde_json::json!({ "type": "result", "subtype": "success", "is_error": false,
+                "num_turns": 0, "user_message_uuids": [msg["uuid"]] }));
+        }
+    }
 }
 
 // ── checks ───────────────────────────────────────────────────────────────────
@@ -307,6 +331,36 @@ async fn exit_fails_requests_while_stdout_is_held() {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+async fn append_tool_call_pairs_and_waits() {
+    let file = pid_file("append_cli");
+    let session = Session::spawn(opts("append_cli", &[(PID_FILE, file.display().to_string())]), Initialize::default())
+        .await
+        .expect("spawn append cli");
+    let call = claude_code_agent::ToolCall::new("toolu_page_1", "open_form", serde_json::json!({ "id": 7 }), "{\"form\":{}}");
+    tokio::time::timeout(Duration::from_secs(5), session.append_tool_call(&call))
+        .await
+        .expect("append must return once the empty result answers it")
+        .expect("append tool call");
+    assert!(!session.is_busy(), "an appended message must not stay in flight");
+    let frames: Vec<serde_json::Value> =
+        std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(frames.len(), 2, "got {frames:?}");
+    assert_eq!(frames[0]["type"], "assistant");
+    assert_eq!(frames[0]["message"]["content"][0]["type"], "tool_use");
+    assert_eq!(frames[0]["message"]["content"][0]["id"], "toolu_page_1");
+    assert_eq!(frames[1]["type"], "user");
+    assert_eq!(frames[1]["shouldQuery"], false);
+    assert_eq!(frames[1]["message"]["content"][0]["tool_use_id"], "toolu_page_1");
+
+    let agent = Agent::new(session.clone());
+    let _turn = agent.prompt("a turn that never ends").await.expect("send prompt");
+    let refused = session.append_tool_call(&call).await;
+    assert!(matches!(refused, Err(SessionError::Busy)), "got {refused:?}");
+    session.close().await;
+    let _ = std::fs::remove_file(&file);
+    println!("fake_cli: append_tool_call sends a paired tool_use/tool_result, waits for its result, refuses while busy");
+}
 
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);

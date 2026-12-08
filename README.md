@@ -8,7 +8,7 @@ You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session
 
 ```toml
 [dependencies]
-claude-code-agent = "0.8"
+claude-code-agent = "0.9"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -89,6 +89,22 @@ Drop the stream to cancel its prompt. A prompt still waiting in line is removed;
 - `session.interrupt()` stops whatever is running.
 - `session.interrupt_all()` also removes every waiting prompt.
 - `UserMessage::with_priority(Priority::Now)` stops the running prompt and starts yours right away.
+
+## Adding to the conversation between prompts
+
+Something the host did outside a prompt can go into the conversation without starting a turn. The model sees it on the next prompt, and a resumed session keeps it.
+
+```rust
+use claude_code_agent::{ToolCall, UserMessage};
+
+// A tool call the host made itself, recorded as if the model had made it.
+let call = ToolCall::new("toolu_page_1", "open_form", serde_json::json!({ "id": 7 }), r#"{"form":{"title":"Connect"}}"#);
+session.append_tool_call(&call).await?;
+// Any other message.
+session.append(UserMessage::text("The merchant opened the connect form.")).await?;
+```
+
+Both wait until the CLI has taken the message in, and fail with `SessionError::Busy` while a turn runs. Give every call an id unique in the conversation: the CLI drops a `tool_result` whose id matches no `tool_use`, without an error. The CLI ends each appended message with an empty `result`, which an `Agent::watch` stream reports as `AgentEvent::Done`.
 
 ## Approving tools and hooks
 
@@ -236,7 +252,7 @@ Runnable programs for each feature are in `examples/`.
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.8.0 -m v0.8.0 && git push origin v0.8.0
+git tag -a v0.9.0 -m v0.9.0 && git push origin v0.9.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.

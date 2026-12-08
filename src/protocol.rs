@@ -372,6 +372,59 @@ impl UserMessage {
     }
 }
 
+/// A tool call the host made on the model's behalf, appended to the
+/// conversation with `Session::append_tool_call`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    /// Id pairing the `tool_use` block with its `tool_result`; unique in the
+    /// conversation. The CLI drops a result whose id matches no call.
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// Tool input.
+    pub input: serde_json::Value,
+    /// What the tool returned.
+    pub content: Vec<ContentBlock>,
+    /// The call failed.
+    pub is_error: bool,
+}
+
+impl ToolCall {
+    /// A successful call with a text result.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, input: serde_json::Value, output: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            input,
+            content: vec![ContentBlock::Text { text: output.into() }],
+            is_error: false,
+        }
+    }
+
+    /// The assistant frame carrying the `tool_use` block.
+    pub(crate) fn request(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "parent_tool_use_id": null,
+            "session_id": "",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": self.id, "name": self.name, "input": self.input }],
+            },
+        })
+    }
+
+    /// The user message carrying the `tool_result` block.
+    pub(crate) fn result(&self) -> UserMessage {
+        UserMessage::blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: self.id.clone(),
+            content: self.content.clone(),
+            is_error: self.is_error.then_some(true),
+        }])
+    }
+}
+
 /// Message body: `role` plus content blocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMessageBody {
