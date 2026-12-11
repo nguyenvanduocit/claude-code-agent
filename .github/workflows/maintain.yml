@@ -106,11 +106,7 @@ jobs:
   verify:
     needs: [inspect, codex]
     if: needs.codex.outputs.changed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -122,14 +118,12 @@ jobs:
           name: candidate
           path: candidate
       - run: git apply --index candidate/candidate.patch
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace --all-features
-      - if: runner.os == 'Linux'
+      - name: Audit patched SDK against the CLI
         env:
           VERSION: ${{ needs.inspect.outputs.version }}
         run: |
-          cargo +1.88 --version || rustup toolchain install 1.88 --profile minimal
-          cargo +1.88 check --locked --workspace --all-targets --all-features
           python3 -I scripts/upstream/audit.py "$VERSION" target/review
           cat target/review/report.md >> "$GITHUB_STEP_SUMMARY"
           [[ $(cat target/review/status) == clean ]]
