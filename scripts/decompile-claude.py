@@ -73,7 +73,12 @@ def load_module_graph(data: bytes) -> tuple[list[dict], int]:
     )
     base = trailer_pos - OFFSETS_SIZE - byte_count
 
+    if base < 0 or mod_len % ENTRY_SIZE or entry_id >= mod_len // ENTRY_SIZE:
+        raise ValueError("Unsupported Bun module table")
+
     def span(off: int, length: int) -> bytes:
+        if off + length > byte_count:
+            raise ValueError("Module pointer outside Bun graph")
         return data[base + off : base + off + length]
 
     modules = []
@@ -95,7 +100,10 @@ def load_module_graph(data: bytes) -> tuple[list[dict], int]:
 def relative_name(module_name: str) -> str:
     if not module_name.startswith(BUNFS_PREFIX):
         raise SystemExit(f"ERROR: unexpected module path {module_name!r}")
-    return module_name[len(BUNFS_PREFIX) :]
+    rel = module_name[len(BUNFS_PREFIX) :]
+    if any(part in ("", ".", "..") for part in rel.split("/")) or "\\" in rel:
+        raise ValueError(f"Invalid module path {module_name!r}")
+    return rel
 
 
 def strip_js_header(content: bytes) -> bytes:
@@ -116,7 +124,7 @@ def text_asset_bytes(contents: bytes, encoding: int) -> bytes:
 
 
 def find_version(entry_js: bytes) -> str:
-    m = re.search(rb'VERSION:"([^"]+)"', entry_js)
+    m = re.search(rb'VERSION:"([0-9]+\.[0-9]+\.[0-9]+)"', entry_js)
     return m.group(1).decode() if m else "unknown"
 
 
@@ -139,13 +147,13 @@ def newest_installed_binary() -> Path:
     return max(candidates, key=lambda p: version_key(p.name))
 
 
-def extract(binary: Path, out_root: Path) -> Path:
+def extract(binary: Path, out_root: Path, *, version_hint=None, allow_sourceless=False) -> Path:
     modules, entry_id = load_module_graph(binary.read_bytes())
     if not 0 <= entry_id < len(modules):
         raise SystemExit(f"ERROR: entry id {entry_id} outside module list ({len(modules)})")
-    if not modules[entry_id]["contents"]:
+    if not modules[entry_id]["contents"] and not allow_sourceless:
         raise SystemExit("Entry module has no embedded JavaScript source (as in Bun AOT builds).")
-    version = find_version(modules[entry_id]["contents"])
+    version = version_hint or find_version(modules[entry_id]["contents"])
     out = out_root / version
     shutil.rmtree(out, ignore_errors=True)  # output is a pure function of the binary
     out.mkdir(parents=True)
@@ -158,6 +166,8 @@ def extract(binary: Path, out_root: Path) -> Path:
             continue
         rel = relative_name(mod["name"])
         if loader == LOADER_JS:
+            if not mod["contents"]:
+                continue
             dest = out / ("cli.js" if i == entry_id else rel)
             body = rewrite_chunk_imports(strip_js_header(mod["contents"]))
             js_count += 1
@@ -175,7 +185,8 @@ def extract(binary: Path, out_root: Path) -> Path:
         "claude_version": version,
         "js_modules": js_count,
         "assets": asset_count,
-        "entry_file": "cli.js",
+        "entry_file": "cli.js" if modules[entry_id]["contents"] else None,
+        "entry_source_bytes": len(modules[entry_id]["contents"]),
     }
     (out / "_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"[extract] wrote {js_count} JS modules + {asset_count} assets")

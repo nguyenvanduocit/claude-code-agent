@@ -306,3 +306,13 @@ To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. For 
 ## License
 
 MIT
+
+The [daily compatibility workflow](https://github.com/nguyenvanduocit/claude-code-agent/actions/workflows/upstream.yml) checks npm’s stable Claude Code release at 02:23 UTC. For a new CLI version or repository revision, it extracts the native Bun package, checks flags, hook names, control requests and user-message fields against Rust, and runs the live Rust callback test against a localhost API fixture. GitHub Issues records review candidates and incomplete scans. The run summary includes the extraction counts and parity results. Only the report is uploaded.
+
+To audit an exact release locally on macOS or Linux with Python 3, zstd, npm and Rust installed, run:
+
+```sh
+python3 -I scripts/upstream/audit.py 2.1.341 target/upstream-report
+```
+
+The extractor in `scripts/decompile-claude.py` includes the Bun module-table reader and text decoders. AOT builds can retain declarations and assets with zero bytes of entry source. In that case the audit records the limitation and checks the CLI through its public interface. The current declaration lookup pairs CLI 2.1.x with Agent SDK 0.3.x at the same patch number.

@@ -1,0 +1,84 @@
+name: Claude Code compatibility
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact CLI version (empty uses npm latest)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: claude-code-compatibility
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      status: ${{ steps.result.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: release
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          version=${REQUESTED:-$(npm view @anthropic-ai/claude-code@latest version)}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: prior
+        if: github.event_name == 'schedule'
+        with:
+          path: target/upstream-report
+          key: upstream-linux-${{ steps.release.outputs.version }}-${{ github.sha }}
+      - if: steps.prior.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: python3 -I scripts/upstream/audit.py "$VERSION" target/upstream-report
+      - id: result
+        run: |
+          echo "status=$(cat target/upstream-report/status)" >> "$GITHUB_OUTPUT"
+          cat target/upstream-report/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compatibility
+          path: target/upstream-report/report.md
+          retention-days: 30
+      - uses: actions/cache/save@v4
+        if: steps.prior.outputs.cache-hit != 'true' && steps.result.outputs.status != 'incomplete'
+        with:
+          path: target/upstream-report
+          key: upstream-linux-${{ steps.release.outputs.version }}-${{ github.sha }}
+
+  issue:
+    needs: inspect
+    if: needs.inspect.outputs.status != 'clean'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: compatibility
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.inspect.outputs.version }}
+          STATUS: ${{ needs.inspect.outputs.status }}
+        run: |
+          title="Review Claude Code $VERSION SDK compatibility ($STATUS)"
+          existing=$(gh api --paginate "repos/$GH_REPO/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100" |
+            jq -sr --arg title "$title" 'add | any(.title == $title)')
+          if [[ "$existing" == false ]]; then
+            printf '\n[Workflow run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GH_REPO" "$GITHUB_RUN_ID" >> report.md
+            gh issue create --title "$title" --body-file report.md
+          fi
+          [[ "$STATUS" != incomplete ]]
