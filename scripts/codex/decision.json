@@ -1,0 +1,1 @@
+{"type":"object","properties":{"decision":{"type":"string","enum":["fix","skip"]},"evidence":{"type":"string"},"test":{"type":"string"}},"required":["decision","evidence","test"],"additionalProperties":false}

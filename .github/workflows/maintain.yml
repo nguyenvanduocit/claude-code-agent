@@ -1,0 +1,174 @@
+name: Codex SDK maintenance
+on:
+  schedule:
+    - cron: '53 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codex-session
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base: ${{ steps.audit.outputs.base }}
+      version: ${{ steps.audit.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: audit
+        run: |
+          version=$(npm view @anthropic-ai/claude-code@latest version)
+          [[ "$version" =~ ^2\.1\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/upstream/audit.py "$version" evidence
+          cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+          [[ $(cat evidence/status) != incomplete ]]
+          archive=$(npm pack "@anthropic-ai/claude-agent-sdk@0.3.${version##*.}" --ignore-scripts --silent)
+          tar -xzOf "$archive" package/sdk.d.ts > evidence/sdk.d.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence
+          path: evidence/
+
+  codex:
+    needs: inspect
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      changed: ${{ steps.package.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.inspect.outputs.base }}
+          sparse-checkout: scripts/codex
+          path: controller
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.inspect.outputs.base }}
+          path: sdk
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: evidence
+          path: evidence
+      - run: npm install --prefix "$RUNNER_TEMP/cli" @openai/codex@0.177.1 --ignore-scripts
+      - name: Restore dedicated CI session
+        env:
+          SESSION: ${{ secrets.CODEX_AUTH_JSON }}
+          WRITER_READY: ${{ secrets.SESSION_WRITER_TOKEN != '' }}
+        run: |
+          [[ "$WRITER_READY" == true && -n "$SESSION" ]] || { echo "::error::Configure CODEX_AUTH_JSON and SESSION_WRITER_TOKEN for this repository"; exit 1; }
+          umask 077
+          mkdir -p ~/.codex
+          printf '%s' "$SESSION" > ~/.codex/auth.json
+          jq -e '.auth_mode == "chatgpt" and (.tokens.refresh_token | type == "string")' ~/.codex/auth.json >/dev/null
+          sha256sum ~/.codex/auth.json > "$RUNNER_TEMP/initial.sha256"
+      - name: Evaluate evidence
+        working-directory: sdk
+        run: |
+          "$RUNNER_TEMP/cli/node_modules/.bin/codex" -a never exec --ephemeral --sandbox read-only \
+            --output-schema ../controller/scripts/codex/decision.json -o ../evidence/decision.json - < ../controller/scripts/codex/review.md > "$RUNNER_TEMP/review.log" 2>&1
+          jq -e '.decision == "fix" or .decision == "skip"' ../evidence/decision.json >/dev/null
+          echo "DECISION=$(jq -r .decision ../evidence/decision.json)" >> "$GITHUB_ENV"
+      - name: Implement and add regression coverage
+        if: env.DECISION == 'fix'
+        working-directory: sdk
+        run: |
+          "$RUNNER_TEMP/cli/node_modules/.bin/codex" -a never exec --ephemeral --sandbox workspace-write - < ../controller/scripts/codex/fix.md > "$RUNNER_TEMP/fix.log" 2>&1
+      - name: Persist refreshed session
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.SESSION_WRITER_TOKEN }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/initial.sha256" ]] && ! sha256sum --status -c "$RUNNER_TEMP/initial.sha256"; then
+            gh secret set CODEX_AUTH_JSON -R "$GITHUB_REPOSITORY" < ~/.codex/auth.json
+          fi
+      - id: package
+        working-directory: sdk
+        run: |
+          python3 -I ../controller/scripts/codex/candidate.py ../candidate
+          if [[ -f ../candidate/candidate.patch ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        if: steps.package.outputs.changed == 'true'
+        with:
+          name: candidate
+          path: candidate/
+
+  verify:
+    needs: [inspect, codex]
+    if: needs.codex.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.inspect.outputs.base }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: candidate
+      - run: git apply --index candidate/candidate.patch
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.inspect.outputs.version }}
+        run: |
+          cargo +1.88 --version || rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 check --locked --workspace --all-targets --all-features
+          python3 -I scripts/upstream/audit.py "$VERSION" target/review
+          cat target/review/report.md >> "$GITHUB_STEP_SUMMARY"
+          [[ $(cat target/review/status) == clean ]]
+
+  release:
+    needs: [inspect, verify]
+    permissions:
+      contents: write
+      actions: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.inspect.outputs.base }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: candidate
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CLI: ${{ needs.inspect.outputs.version }}
+        run: |
+          version=$(cat candidate/version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git apply --index candidate/candidate.patch
+          python3 - <<'PYTHON'
+          import re, subprocess
+          paths = subprocess.check_output(["git", "diff", "--cached", "--raw", "--no-renames", "-z"]).split(b"\0")
+          for meta, path in zip(paths[0::2], paths[1::2]):
+              old, new, _, _, status = meta.split()
+              if new != b"100644" or status not in (b"A", b"M"):
+                  raise SystemExit("Unexpected candidate entry type")
+              if path not in (b"Cargo.toml", b"Cargo.lock", b"claude-code-agent-macros/Cargo.toml") and not re.fullmatch(
+                      rb"(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", path):
+                  raise SystemExit("Unexpected candidate path")
+          PYTHON
+          git config user.name 'Codex SDK maintenance'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Improve compatibility with Claude Code $CLI ($version)"
+          git tag -a "v$version" -m "Release $version"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$version"
+          gh workflow run release.yml --ref "v$version"
