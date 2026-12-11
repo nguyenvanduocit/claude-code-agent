@@ -50,7 +50,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: compatibility
-          path: target/upstream-report/report.md
+          path: |
+            target/upstream-report/report.md
+            target/upstream-report/hook-contracts.json
           retention-days: 30
       - uses: actions/cache/save@v4
         if: steps.prior.outputs.cache-hit != 'true' && steps.result.outputs.status != 'incomplete'

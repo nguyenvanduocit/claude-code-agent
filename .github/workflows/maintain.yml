@@ -30,8 +30,6 @@ jobs:
           python3 -I scripts/upstream/audit.py "$version" evidence
           cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
           [[ $(cat evidence/status) != incomplete ]]
-          archive=$(npm pack "@anthropic-ai/claude-agent-sdk@0.3.${version##*.}" --ignore-scripts --silent)
-          tar -xzOf "$archive" package/sdk.d.ts > evidence/sdk.d.ts
       - uses: actions/upload-artifact@v4
         with:
           name: evidence
@@ -61,6 +59,17 @@ jobs:
           name: evidence
           path: evidence
       - run: npm install --prefix "$RUNNER_TEMP/cli" @openai/codex@0.177.1 --ignore-scripts
+      - name: Prepare the exact CLI for local investigation
+        env:
+          VERSION: ${{ needs.inspect.outputs.version }}
+        run: |
+          mkdir "$RUNNER_TEMP/upstream-cli"
+          cd "$RUNNER_TEMP/upstream-cli"
+          archive=$(npm pack "@anthropic-ai/claude-code-linux-x64@$VERSION" --ignore-scripts --silent)
+          tar -xzOf "$archive" package/claude > claude
+          chmod +x claude
+          [[ "$(./claude --version | cut -d' ' -f1)" == "$VERSION" ]]
+          echo "$PWD" >> "$GITHUB_PATH"
       - name: Restore dedicated CI session
         env:
           SESSION: ${{ secrets.CODEX_AUTH_JSON }}
@@ -77,13 +86,32 @@ jobs:
         run: |
           "$RUNNER_TEMP/cli/node_modules/.bin/codex" -a never exec --ephemeral --sandbox read-only \
             --output-schema ../controller/scripts/codex/decision.json -o ../evidence/decision.json - < ../controller/scripts/codex/review.md > "$RUNNER_TEMP/review.log" 2>&1
-          jq -e '.decision == "fix" or .decision == "skip"' ../evidence/decision.json >/dev/null
+          jq -e '.decision == "fix" or .decision == "skip" or .decision == "defer"' ../evidence/decision.json >/dev/null
           echo "DECISION=$(jq -r .decision ../evidence/decision.json)" >> "$GITHUB_ENV"
       - name: Implement and add regression coverage
         if: env.DECISION == 'fix'
         working-directory: sdk
         run: |
           "$RUNNER_TEMP/cli/node_modules/.bin/codex" -a never exec --ephemeral --sandbox workspace-write - < ../controller/scripts/codex/fix.md > "$RUNNER_TEMP/fix.log" 2>&1
+      - name: Independently assess the candidate
+        if: env.DECISION == 'fix'
+        working-directory: sdk
+        run: |
+          "$RUNNER_TEMP/cli/node_modules/.bin/codex" -a never exec --ephemeral --sandbox read-only \
+            --output-schema ../controller/scripts/codex/assessment.json -o ../evidence/assessment.json - < ../controller/scripts/codex/assess.md > "$RUNNER_TEMP/assessment.log" 2>&1
+          jq -e '.decision == "approve" or .decision == "hold"' ../evidence/assessment.json >/dev/null
+          echo "ASSESSMENT=$(jq -r .decision ../evidence/assessment.json)" >> "$GITHUB_ENV"
+      - name: Record maintenance decision
+        run: |
+          echo "Investigation decision: $DECISION" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "${ASSESSMENT:-}" ]]; then echo "Patch assessment: $ASSESSMENT" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-decisions
+          path: |
+            evidence/decision.json
+            evidence/assessment.json
+          retention-days: 30
       - name: Persist refreshed session
         if: always()
         env:
@@ -93,6 +121,7 @@ jobs:
             gh secret set CODEX_AUTH_JSON -R "$GITHUB_REPOSITORY" < ~/.codex/auth.json
           fi
       - id: package
+        if: env.ASSESSMENT == 'approve'
         working-directory: sdk
         run: |
           python3 -I ../controller/scripts/codex/candidate.py ../candidate

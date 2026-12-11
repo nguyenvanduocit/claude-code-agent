@@ -1,1 +1,33 @@
-{"type":"object","properties":{"decision":{"type":"string","enum":["fix","skip"]},"evidence":{"type":"string"},"test":{"type":"string"}},"required":["decision","evidence","test"],"additionalProperties":false}
+{
+  "type": "object",
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": [
+        "fix",
+        "defer",
+        "skip"
+      ]
+    },
+    "hypothesis": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "counterevidence": {
+      "type": "string"
+    },
+    "test": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "decision",
+    "hypothesis",
+    "evidence",
+    "counterevidence",
+    "test"
+  ],
+  "additionalProperties": false
+}

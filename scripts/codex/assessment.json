@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "hold"
+      ]
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "regression_test": {
+      "type": "string"
+    },
+    "uncertainty": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "decision",
+    "evidence",
+    "regression_test",
+    "uncertainty"
+  ],
+  "additionalProperties": false
+}

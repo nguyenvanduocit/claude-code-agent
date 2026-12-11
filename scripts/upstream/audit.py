@@ -26,11 +26,14 @@ def unpack_member(package, member, dest):
     archive.unlink()
 
 
-def common_hook_fields(output, report):
+def embedded_types(output):
     assets = list((output / "__assets").glob("claude-code.d.ts*.zst"))
     if len(assets) != 1:
         raise ValueError("Cannot identify embedded Claude Code type declarations")
-    types = subprocess.check_output(["zstd", "-dc", assets[0]], text=True)
+    return subprocess.check_output(["zstd", "-dc", assets[0]], text=True)
+
+
+def common_hook_fields(types, report):
     base = re.search(r"^( *)type BaseHookInput = \{\n(.*?)^\1\}", types, re.M | re.S)
     if not base:
         raise ValueError("Cannot read embedded BaseHookInput")
@@ -49,7 +52,7 @@ def common_hook_fields(output, report):
     return missing
 
 
-def audit(version, work, report):
+def audit(version, work, report, evidence):
     system = {"Darwin": "darwin", "Linux": "linux"}[platform.system()]
     arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64"}[platform.machine()]
     binary = work / "claude"
@@ -62,12 +65,23 @@ def audit(version, work, report):
     manifest = json.loads((output / "_manifest.json").read_text())
     report.append(f"Recovered {manifest['js_modules']} JS modules and {manifest['assets']} assets. "
                   f"Embedded entry source: {manifest['entry_source_bytes']} bytes.")
-    hook_fields = common_hook_fields(output, report)
+    embedded = embedded_types(output)
+    hook_fields = common_hook_fields(embedded, report)
     sdk = "0.3." + version.split(".")[2]
     if not version.startswith("2.1."):
         raise ValueError("Review CLI to Agent SDK version mapping")
-    types = work / "sdk.d.ts"
+    types = evidence / "sdk.d.ts"
     unpack_member(f"@anthropic-ai/claude-agent-sdk@{sdk}", "package/sdk.d.ts", types)
+    cli_types = work / "embedded.d.ts"
+    cli_types.write_text(embedded)
+    compiler = work / "typescript"
+    subprocess.run(["npm", "install", "--prefix", compiler, "--ignore-scripts", "--no-audit",
+                    "--no-fund", "typescript@5.9.3"], check=True)
+    summary = subprocess.check_output([
+        "node", SCRIPTS / "upstream/hook-contracts.cjs", compiler / "node_modules/typescript",
+        cli_types, types.resolve(), (evidence / "hook-contracts.json").resolve()
+    ], text=True)
+    report.append(summary.strip())
     env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ["PATH"])
     parity = subprocess.run([sys.executable, "-I", SCRIPTS / "cli-parity.py", "--sdk-types", types],
                             env=env, capture_output=True, text=True)
@@ -93,14 +107,14 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
         parser.error("Expected a numeric CLI release")
+    args.output.mkdir(parents=True, exist_ok=True)
     report = []
     with tempfile.TemporaryDirectory() as temp:
         try:
-            status = audit(args.version, Path(temp), report)
+            status = audit(args.version, Path(temp), report, args.output)
         except (Exception, SystemExit) as exc:
             report.append(f"Analysis incomplete: {exc}")
             status = "incomplete"
-    args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "report.md").write_text("\n\n".join(report) + "\n")
     (args.output / "status").write_text(status + "\n")
     print("\n\n".join(report))
