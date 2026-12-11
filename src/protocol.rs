@@ -894,6 +894,12 @@ impl SystemMessage {
 pub struct AssistantMessage {
     /// The model message.
     pub message: AssistantMessageBody,
+    /// UUID of this frame, if supplied by the CLI.
+    #[serde(default)]
+    pub uuid: Option<String>,
+    /// UUIDs of earlier messages that this frame replaces.
+    #[serde(default)]
+    pub supersedes: Vec<String>,
     /// Session the frame belongs to.
     #[serde(default)]
     pub session_id: Option<String>,

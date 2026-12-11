@@ -20,7 +20,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use claude_code_agent::protocol::ToolDef;
+use claude_code_agent::protocol::{AssistantBlock, InboundMessage, ToolDef};
 use claude_code_agent::{
     Agent, Initialize, SdkMcpServer, SdkTool, Session, SessionError, SessionOptions, ToolContext, ToolResult,
 };
@@ -28,6 +28,8 @@ use claude_code_agent::{
 const ROLE: &str = "CLAUDE_SDK_TEST_ROLE";
 const PID_FILE: &str = "CLAUDE_SDK_TEST_PID_FILE";
 const WHO: &str = "CLAUDE_SDK_TEST_WHO";
+const ORIGINAL_UUID: &str = "00000000-0000-4000-8000-000000000001";
+const REPLACEMENT_UUID: &str = "00000000-0000-4000-8000-000000000002";
 
 fn main() {
     match std::env::var(ROLE).as_deref() {
@@ -42,6 +44,7 @@ fn main() {
         }
         Ok("held_cli") => held_cli(),
         Ok("append_cli") => append_cli(),
+        Ok("supersedes_cli") => supersedes_cli(),
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
         _ => {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -53,6 +56,7 @@ fn main() {
             rt.block_on(hung_cli_does_not_wedge_the_session());
             rt.block_on(exit_fails_requests_while_stdout_is_held());
             rt.block_on(append_tool_call_pairs_and_waits());
+            rt.block_on(assistant_frames_preserve_supersession());
         }
     }
 }
@@ -192,12 +196,74 @@ fn append_cli() {
     }
 }
 
+fn supersedes_cli() {
+    handshake();
+    let mut lines = std::io::stdin().lock().lines().map_while(Result::ok);
+    // Wait for a prompt so the receiver is subscribed before emitting frames.
+    let prompt: serde_json::Value = serde_json::from_str(&lines.next().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "user");
+
+    let frame = |text| serde_json::json!({
+        "type": "assistant",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] },
+        "parent_tool_use_id": null,
+        "session_id": "test-session"
+    });
+    let mut original = frame("withdrawn");
+    original["uuid"] = serde_json::json!(ORIGINAL_UUID);
+    emit(&original);
+    let mut replacement = frame("replacement");
+    replacement["uuid"] = serde_json::json!(REPLACEMENT_UUID);
+    replacement["supersedes"] = serde_json::json!([ORIGINAL_UUID]);
+    emit(&replacement);
+    emit(&frame("legacy"));
+    for _ in lines {}
+}
+
 // ── checks ───────────────────────────────────────────────────────────────────
 
 fn opts(role: &str, extra: &[(&str, String)]) -> SessionOptions {
     let mut env = vec![(ROLE.to_string(), role.to_string())];
     env.extend(extra.iter().map(|(k, v)| ((*k).to_string(), v.clone())));
     SessionOptions { binary: std::env::current_exe().unwrap(), env, ..Default::default() }
+}
+
+async fn assistant_frames_preserve_supersession() {
+    let session = Session::spawn(opts("supersedes_cli", &[]), Initialize::default()).await.unwrap();
+    let mut frames = session.subscribe();
+    session
+        .send(&serde_json::json!({ "type": "user", "message": { "role": "user", "content": "hi" } }))
+        .await
+        .unwrap();
+
+    let mut transcript = std::collections::HashMap::new();
+    for (uuid, supersedes, text) in [
+        (Some(ORIGINAL_UUID), &[][..], "withdrawn"),
+        (Some(REPLACEMENT_UUID), &[ORIGINAL_UUID][..], "replacement"),
+        (None, &[][..], "legacy"),
+    ] {
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv()).await.unwrap().unwrap();
+        let InboundMessage::Assistant(message) = frame.as_ref() else {
+            panic!("expected assistant frame, got {frame:?}");
+        };
+        assert_eq!(message.uuid.as_deref(), uuid);
+        assert_eq!(message.supersedes, supersedes);
+        let [AssistantBlock::Text { text: actual_text }] = message.message.content.as_slice() else {
+            panic!("expected one text block, got {:?}", message.message.content);
+        };
+        assert_eq!(actual_text, text);
+        for id in &message.supersedes {
+            transcript.remove(id);
+        }
+        if let Some(id) = &message.uuid {
+            transcript.insert(id.clone(), actual_text.clone());
+        }
+    }
+    assert_eq!(
+        transcript,
+        std::collections::HashMap::from([(REPLACEMENT_UUID.to_owned(), "replacement".to_owned())])
+    );
+    session.close().await;
 }
 
 fn pid_file(name: &str) -> std::path::PathBuf {
