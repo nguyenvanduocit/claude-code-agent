@@ -875,6 +875,12 @@ pub struct SystemMessage {
 }
 
 impl SystemMessage {
+    /// Opaque feature tag carried by informational frames, if it is a string.
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        self.extra.get("tag").and_then(serde_json::Value::as_str)
+    }
+
     /// `REPL` or `Eval` in `tools[]` = Code Mode active (see `SessionOptions::code_mode`).
     #[must_use]
     pub fn code_mode_active(&self) -> bool {

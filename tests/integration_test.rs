@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use claude_code_agent::protocol::{HookEventKind, HookOutput, PermissionMode, ToolDecision};
 use claude_code_agent::{
-    Agent, AgentEvent, CanUseTool, HookRegistry, Initialize, SdkMcpServer, Session, SessionOptions,
-    TurnResult,
+    Agent, AgentEvent, CanUseTool, HookRegistry, InboundMessage, Initialize, SdkMcpServer, Session,
+    SessionOptions, TurnResult,
 };
 use tokio_stream::StreamExt;
 
@@ -358,6 +358,37 @@ async fn appended_tool_call_is_seen_and_resumed() {
     assert!(text.contains("HERON-77"), "appended tool call not resumed");
 }
 
+#[test]
+fn informational_system_message_tag() {
+    use serde_json::json;
+
+    for (tag, expected) in [
+        (Some(json!("skill_shell_hook")), Some("skill_shell_hook")),
+        (None, None),
+        (Some(json!(42)), None),
+        (Some(json!("future_feature")), Some("future_feature")),
+    ] {
+        let mut frame = json!({
+            "type": "system",
+            "subtype": "informational",
+            "session_id": "test-session",
+            "uuid": "1a2b3c4d-1234-4234-8234-123456789abc",
+            "content": "test denial",
+            "level": "notice",
+        });
+        if let Some(tag) = &tag {
+            frame["tag"] = tag.clone();
+        }
+
+        let message = serde_json::from_str::<InboundMessage>(&frame.to_string()).unwrap();
+        let InboundMessage::System(system) = message else {
+            panic!("expected a system frame, got {message:?}");
+        };
+        assert_eq!(system.tag(), expected);
+        assert_eq!(system.extra.get("tag"), tag.as_ref());
+    }
+}
+
 /// Runs the installed CLI against a local endpoint. No account or model is used.
 #[tokio::test]
 #[ignore = "requires a real CLI with Interrupt and PreSkillShellCommand"]
@@ -428,8 +459,8 @@ async fn recent_sdk_hook_callbacks() -> anyhow::Result<()> {
         }
         loop {
             let frame = frames.recv().await.expect("CLI exited before reporting the denial");
-            if let claude_code_agent::InboundMessage::System(system) = &*frame
-                && system.extra.get("tag").and_then(|v| v.as_str()) == Some("skill_shell_hook")
+            if let InboundMessage::System(system) = &*frame
+                && system.tag() == Some("skill_shell_hook")
             {
                 assert!(system.extra["content"].as_str().unwrap().contains("test denial"));
                 break;
