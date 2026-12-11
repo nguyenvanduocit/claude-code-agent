@@ -87,3 +87,40 @@ async fn prompt_stream_holds_only_its_own_turn() {
     assert!(!agent.session().is_busy());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn unchecked_action_errors_keep_the_cli_diagnostic() {
+    use claude_code_agent::protocol::{ResultMessage, TurnErrorKind};
+    let diagnostic = "Auto mode could not check Bash. [auto_mode_unchecked]";
+    for subtype in ["success", "error_during_execution"] {
+        let frame: ResultMessage = serde_json::from_value(serde_json::json!({
+            "subtype": subtype, "is_error": true, "result": "Earlier assistant text",
+            "errors": ["earlier diagnostic", diagnostic]
+        })).unwrap();
+        assert!(!frame.is_success());
+        assert_eq!(frame.error_kind(), TurnErrorKind::AutoModeUnchecked);
+        assert_eq!(frame.error_message(), diagnostic);
+    }
+    let frame: ResultMessage = serde_json::from_value(serde_json::json!({
+        "subtype":"success", "is_error":true, "result":"API error",
+        "errors":["something else"]
+    })).unwrap();
+    assert_eq!(frame.error_kind(), TurnErrorKind::Api);
+    assert_eq!(frame.error_message(), "API error");
+}
+
+#[test]
+fn bash_hook_keeps_tool_and_subagent_identity_separate() {
+    use claude_code_agent::HookEventPayload;
+    let mut frame = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "tool-1",
+        "agent_type": "reviewer"
+    });
+    let main: HookEventPayload = serde_json::from_value(frame.clone()).unwrap();
+    assert_eq!(main.agent_id(), None);
+    assert_eq!(main.agent_type(), Some("reviewer"));
+    frame["agent_id"] = "agent-2".into();
+    let child: HookEventPayload = serde_json::from_value(frame).unwrap();
+    assert_eq!(child.agent_id(), Some("agent-2"));
+    assert_eq!(child.tool_use_id.as_deref(), Some("tool-1"));
+}

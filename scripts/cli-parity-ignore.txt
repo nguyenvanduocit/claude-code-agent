@@ -14,8 +14,6 @@
 --dangerously-skip-permissions            SessionOptions::permission_mode = BypassPermissions
 --allow-dangerously-skip-permissions      SessionOptions::permission_mode = BypassPermissions
 --debug                                   SessionOptions::debug_file, or extra_args
---allowed                                 regex fragment of --allowedTools (covered)
---disallowed                              regex fragment of --disallowedTools (covered)
 
 # Interactive terminal, desktop or remote-session features.
 --ax-screen-reader                        terminal rendering

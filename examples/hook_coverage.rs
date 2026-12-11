@@ -1,4 +1,4 @@
-//! Register an SDK callback on all 33 hook events, drive a session through
+//! Register an SDK callback on all 35 hook events, drive a session through
 //! tool calls, a failing tool, a subagent, a cd and a compaction, then print
 //! which events reached Rust.
 //!
@@ -10,7 +10,7 @@ use claude_code_agent::protocol::{HookEventKind, HookOutput, PermissionMode};
 use claude_code_agent::{compaction, Agent, AgentEvent, HookRegistry, Initialize, Session, SessionOptions};
 use tokio_stream::StreamExt;
 
-const ALL: [HookEventKind; 33] = {
+const ALL: [HookEventKind; 35] = {
     use HookEventKind::*;
     [
         PreToolUse, PostToolUse, PostToolUseFailure, PostToolBatch, Notification, UserPromptSubmit,
@@ -18,7 +18,7 @@ const ALL: [HookEventKind; 33] = {
         PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, PermissionRequest, PermissionDenied,
         Setup, TeammateIdle, TaskCreated, TaskCompleted, Elicitation, ElicitationResult, ConfigChange,
         WorktreeCreate, WorktreeRemove, InstructionsLoaded, CwdChanged, FileChanged, DirectoryAdded,
-        MessageDisplay,
+        MessageDisplay, Interrupt, PreSkillShellCommand,
     ]
 };
 
@@ -77,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
             None => println!("  -      {name}"),
         }
     }
-    println!("{}/33 events reached SDK callbacks", fired.len());
+    println!("{}/35 events reached SDK callbacks", fired.len());
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

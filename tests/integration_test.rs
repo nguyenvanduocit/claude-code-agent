@@ -357,3 +357,102 @@ async fn appended_tool_call_is_seen_and_resumed() {
     eprintln!("resumed text={text:?}");
     assert!(text.contains("HERON-77"), "appended tool call not resumed");
 }
+
+/// Runs the installed CLI against a local endpoint. No account or model is used.
+#[tokio::test]
+#[ignore = "requires a real CLI with Interrupt and PreSkillShellCommand"]
+async fn recent_sdk_hook_callbacks() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio::time::{Duration, timeout};
+
+    let dir = std::env::temp_dir().join(format!("sdk-hooks-{}", uuid::Uuid::new_v4()));
+    let skill = dir.join(".claude/skills/probe");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(skill.join("SKILL.md"),
+        "---\nname: probe\ndescription: Test inline shell hook\n---\n!`echo fixture`\n")?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (requests, mut pending) = mpsc::unbounded_channel();
+    let mock = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                let mut line = String::new();
+                BufReader::new(&mut socket).read_line(&mut line).await.ok()?;
+                if line.starts_with("POST /v1/messages ") || line.starts_with("POST /v1/messages?") {
+                    requests.send(socket).ok()?;
+                } else {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.ok()?;
+                }
+                Some(())
+            });
+        }
+    });
+    let result = timeout(Duration::from_secs(25), async {
+        let (observed, mut events) = mpsc::unbounded_channel();
+        let mut hooks = HookRegistry::new();
+        let skill_events = observed.clone();
+        hooks.on(HookEventKind::PreSkillShellCommand, Some("Bash"), move |payload| {
+            let _ = skill_events.send(payload);
+            async { HookOutput::deny_skill_shell_command("test denial") }
+        });
+        hooks.on(HookEventKind::Interrupt, Some("user"), move |payload| {
+            let _ = observed.send(payload);
+            async { HookOutput::allow() }
+        });
+        let session = Session::spawn(SessionOptions {
+            cwd: Some(dir.clone()), hooks, strict_mcp_config: true, persist_session: false,
+            clear_env: true, env: vec![
+                ("PATH".into(), std::env::var("PATH")?),
+                ("HOME".into(), dir.to_string_lossy().into_owned()),
+                ("ANTHROPIC_API_KEY".into(), "local-fixture".into()),
+                ("ANTHROPIC_BASE_URL".into(), endpoint.clone()),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+            ], ..Default::default()
+        }, Initialize::default()).await?;
+        let agent = Agent::new(session.clone());
+        let mut frames = session.subscribe();
+        let _turn = agent.prompt("/probe").await?;
+        let payload = events.recv().await.unwrap();
+        assert_eq!(payload.command_name(), Some("probe"));
+        assert_eq!(payload.invoked_by(), Some("user"));
+        match session.cli_version() {
+            Some("2.1.341") => assert!(payload.model().is_none()),
+            Some("2.1.345") => {
+                assert!(payload.model().is_some());
+                assert!(payload.context_window_size().is_some_and(|size| size > 0));
+            }
+            _ => {}
+        }
+        loop {
+            let frame = frames.recv().await.expect("CLI exited before reporting the denial");
+            if let claude_code_agent::InboundMessage::System(system) = &*frame
+                && system.extra.get("tag").and_then(|v| v.as_str()) == Some("skill_shell_hook")
+            {
+                assert!(system.extra["content"].as_str().unwrap().contains("test denial"));
+                break;
+            }
+        }
+        let _held_request = pending.recv().await.unwrap();
+        let mut monitor = session.process_monitor(claude_code_agent::resources::ResourceOptions {
+            network: true, ..Default::default()
+        });
+        let snapshot = monitor.sample().await?.expect("live session");
+        let cli = snapshot.processes.iter().find(|p| Some(p.process.pid) == session.pid()).unwrap();
+        assert!(cli.memory_bytes.is_some_and(|bytes| bytes > 0));
+        if std::env::var_os("CLAUDE_SDK_TEST_NETWORK_COUNTERS").is_some() {
+            assert!(cli.network.is_some_and(|bytes| bytes.sent > 0));
+        }
+        session.interrupt().await?;
+        let payload = events.recv().await.unwrap();
+        assert_eq!((payload.source(), payload.reason(), payload.via()),
+            (Some("user"), Some("stop"), Some("client")));
+        session.close().await;
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    mock.abort();
+    std::fs::remove_dir_all(dir)?;
+    result?
+}

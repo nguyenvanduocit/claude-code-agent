@@ -1,6 +1,13 @@
 # claude-code-agent
 
-Run [Claude Code](https://claude.ai/claude-code) from Rust. Each `Session` keeps one `claude` process running, so you can send prompts, watch Claude work, approve or block its tools, and give it tools written in Rust.
+[![CI](https://github.com/nguyenvanduocit/claude-code-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyenvanduocit/claude-code-agent/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/claude-code-agent.svg)](https://crates.io/crates/claude-code-agent) [![docs.rs](https://docs.rs/claude-code-agent/badge.svg)](https://docs.rs/claude-code-agent)
+
+A Rust SDK for applications that supervise Claude Code. Keep a CLI session alive across turns, serve MCP tools from your Rust process, and follow a tool call from a subagent hook to its result. Track the CLI’s process tree alongside task progress to see which programs are still running and what resources they consume.
+
+- **Supervise sessions.** Stream turns, cancel prompts, stop background tasks, and observe process exits even when a child still holds stdout open.
+- **Trace subagents and Bash.** Register handlers for 35 hook event types on current CLIs. On Bash tool hooks, read `tool_input`, `tool_use_id` and, when supplied, `agent_id()`. Use task and run IDs to distinguish resumed work.
+- **Measure processes.** Sample CPU, resident memory, I/O and supported network counters by PID. A subagent can share the CLI’s process, so a PID can cover several tasks. [Platform coverage](#observing-sessions-and-their-processes)
+- **Reproduce failures.** Record JSONL sessions and replay turns locally. The test suite exercises hung CLIs, merged prompts, cancellation, inherited stdout and child-process cleanup. Live tests exercised hook denial, interrupts and loopback network accounting with Claude Code 2.1.341 and 2.1.345 on macOS. [Tests](https://github.com/nguyenvanduocit/claude-code-agent/tree/main/tests)
 
 You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session::spawn` refuses an older version.
 
@@ -8,7 +15,7 @@ You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session
 
 ```toml
 [dependencies]
-claude-code-agent = "0.9"
+claude-code-agent = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -140,7 +147,42 @@ let opts = SessionOptions {
 };
 ```
 
-`HookEventKind` has every Claude Code hook. These fire for Rust hooks: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `SessionStart`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `MessageDisplay`. `CwdChanged` and `FileChanged` only reach shell hooks in your settings.
+`HookEventKind` has every Claude Code hook. These fire for Rust hooks: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `SessionStart`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `MessageDisplay`. Newer CLIs also deliver `Interrupt` (match `user`, `session`, or `system`) and `PreSkillShellCommand` (match the shell tool, then inspect `command_name()`). Return `HookOutput::deny_skill_shell_command(reason)` to refuse an inline shell command. On 2.1.345, callbacks can also read `model()` and `context_window_size()` when present. `CwdChanged` and `FileChanged` only reach shell hooks in your settings.
+
+## Observing sessions and their processes
+
+`session.watch_state()` returns a Tokio watch receiver with `Running`, `Closing`, or `Exited { code }`. It retains the latest state for late subscribers. `session.watch_tasks()` streams Claude's task starts, progress, updates and terminal notifications, including between turns. Use `(session_id, task_id, run_id)` to distinguish executions of a resumed task. A start frame can supply `parent_task_id` for nested work. Pass the Claude task ID to `stop_task()` or `task_output()`.
+
+`session.watch_children(interval)` reports when an OS descendant first appears, changes scheduling state, or disappears from the sampled tree. Short-lived and reparented children may escape observation. Claude can run multiple subagents inside one PID.
+
+For a current resource snapshot, call `monitor.sample().await?`. For periodic updates:
+
+```rust
+use claude_code_agent::resources::ResourceOptions;
+use std::time::Duration;
+use tokio_stream::StreamExt;
+
+let monitor = session.process_monitor(ResourceOptions { network: true, ..Default::default() });
+let mut samples = Box::pin(monitor.track(Duration::from_secs(1))?);
+while let Some(sample) = samples.next().await {
+    let sample = sample?;
+    if let Some(reason) = &sample.network_error { eprintln!("{reason}"); }
+    for row in sample.processes {
+        println!("{} {} cpu={:?}% rss={:?} disk={:?} net={:?}",
+            row.process.pid, row.process.name, row.cpu_percent, row.memory_bytes, row.disk, row.network);
+    }
+}
+```
+
+The sampler includes the CLI PID and its visible descendants. Each counter can be switched off. CPU time is available on the first sample. CPU percentage requires two samples spaced at least `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` apart and can exceed 100% on multiple cores. Memory and I/O counters use bytes.
+
+| Platform | Process I/O | Per-process network |
+|---|---|---|
+| macOS | Disk reads and writes | TCP and UDP totals reported by `nettop` |
+| Linux | Disk reads and writes | `ss` (iproute2) counters for visible, uniquely owned active TCP sockets. Totals can fall when a socket closes |
+| Windows | All process I/O | Sampling returns a network diagnostic and continues collecting the other counters |
+
+A missing network row yields `None`. Network collection starts only when selected. Dropping a stream ends its sampling, and observers can outlive the session without keeping Claude alive.
 
 ## Tools written in Rust
 
@@ -252,14 +294,14 @@ Runnable programs for each feature are in `examples/`.
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.9.0 -m v0.9.0 && git push origin v0.9.0
+git tag -a v0.10.0 -m v0.10.0 && git push origin v0.10.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
 
-After a Claude Code update, run `python3 -I scripts/cli-parity.py` to list new CLI flags and requests the SDK doesn't support yet. Deliberate gaps and their reasons are in `scripts/cli-parity-ignore.txt`.
+After a Claude Code update, run `python3 -I scripts/cli-parity.py` to list new CLI flags and requests the SDK doesn't support yet. For AOT executables, pass `--sdk-types /path/to/sdk.d.ts` using the official Agent SDK declaration for the matching CLI release (e.g. SDK 0.3.345 for CLI 2.1.345). Deliberate gaps and their reasons are in `scripts/cli-parity-ignore.txt`.
 
-To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. It unpacks the installed `claude` binary into `target/claude-src/<version>/`; `DESIGN.md` cites those files as `chunk-*.js:line`.
+To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. For builds containing JS source, it unpacks the installed `claude` binary into `target/claude-src/<version>/`; `DESIGN.md` cites those files as `chunk-*.js:line`.
 
 ## License
 

@@ -93,6 +93,9 @@ pub struct Initialize {
     /// Declares that the host renders a per-task stop control (`stop_task`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_task_stop_affordance: Option<bool>,
+    /// Ask a human through can_use_tool when auto mode has no safety check available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_when_auto_mode_cannot_check: Option<bool>,
     /// Workspace trust the host obtained from the user for `directory`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_trust: Option<WorkspaceTrust>,
@@ -289,6 +292,16 @@ pub enum Priority {
     Later,
 }
 
+/// One pasted entry on a user prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PastedContent {
+    /// A plain-text paste.
+    Text(String),
+    /// Pasted content blocks. The CLI appends text blocks in order.
+    Blocks(Vec<ContentBlock>),
+}
+
 /// A user turn.
 /// Source: _internal/client.py:126–131
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +331,12 @@ pub struct UserMessage {
     /// dispatch, and no turn-start context attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_composed: Option<bool>,
+    /// Pastes removed from the typed prompt, appended by the CLI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted_content: Vec<PastedContent>,
+    /// Pasted strings already present in the prompt at their original positions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_pastes: Vec<String>,
 }
 
 impl UserMessage {
@@ -338,6 +357,8 @@ impl UserMessage {
             should_query: None,
             timestamp: None,
             client_composed: None,
+            pasted_content: vec![],
+            inline_pastes: vec![],
         }
     }
 
@@ -679,6 +700,18 @@ impl HookOutput {
         Self { decision: Some(HookDecision::Block), reason: Some(reason.into()), ..Self::default() }
     }
 
+    /// Refuse an inline shell command during a skill load.
+    pub fn deny_skill_shell_command(reason: impl Into<String>) -> Self {
+        Self {
+            hook_specific_output: Some(serde_json::json!({
+                "hookEventName": HookEventKind::PreSkillShellCommand,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason.into(),
+            })),
+            ..Self::default()
+        }
+    }
+
     /// Inject `additionalContext` for the given event. Only events where
     /// `HookEventKind::accepts_additional_context` holds carry it; for any
     /// other the CLI rejects the output, so this logs a warning.
@@ -952,6 +985,10 @@ pub struct InboundUserMessage {
     /// Subagent that produced the frame.
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// Type of the subagent that produced the message.
+    pub subagent_type: Option<String>,
+    /// Human-readable description of its task.
+    pub task_description: Option<String>,
     /// Message body.
     #[serde(default)]
     pub message: Option<InboundUserBody>,
@@ -1097,9 +1134,15 @@ impl ResultMessage {
         self.user_message_uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid))
     }
 
+    fn unchecked_action_error(&self) -> Option<&str> {
+        self.errors.as_ref()?.last()?.as_str().filter(|message|
+            self.is_error && message.ends_with("[auto_mode_unchecked]"))
+    }
+
     /// Category of a failed turn.
     #[must_use]
     pub fn error_kind(&self) -> TurnErrorKind {
+        if self.unchecked_action_error().is_some() { return TurnErrorKind::AutoModeUnchecked; }
         match self.subtype.as_str() {
             "error_during_execution" => TurnErrorKind::Execution,
             "error_max_turns" => TurnErrorKind::MaxTurns,
@@ -1114,6 +1157,7 @@ impl ResultMessage {
     /// `error_*` subtypes the subtype, then its `errors` details.
     #[must_use]
     pub fn error_message(&self) -> String {
+        if let Some(reason) = self.unchecked_action_error() { return reason.to_owned(); }
         if let Some(r) = self.result.as_ref().filter(|r| self.is_error && !r.is_empty()) {
             return r.clone();
         }
@@ -1136,6 +1180,8 @@ pub enum TurnErrorKind {
     MaxBudget,
     /// `error_max_structured_output_retries`.
     StructuredOutputRetries,
+    /// Auto mode could not check an action and the CLI marked the turn as failed.
+    AutoModeUnchecked,
     /// The API call failed (`is_error` on a `success` result).
     Api,
     /// The CLI exited before the turn ended.
@@ -1264,6 +1310,20 @@ pub struct CanUseToolRequest {
     /// Fields not named above.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl CanUseToolRequest {
+    /// The CLI can continue while the host displays this prompt.
+    #[must_use]
+    pub fn non_blocking(&self) -> bool {
+        self.extra.get("non_blocking").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    /// A human must decide this call because the auto-mode check was unavailable.
+    #[must_use]
+    pub fn auto_mode_unchecked(&self) -> bool {
+        self.extra.get("auto_mode_unchecked").and_then(serde_json::Value::as_bool) == Some(true)
+    }
 }
 
 /// Source: binary elicitation schema
@@ -1481,6 +1541,56 @@ pub struct HookEventPayload {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+impl HookEventPayload {
+    /// Subagent that fired this hook, when the CLI supplies its ID.
+    #[must_use]
+    pub fn agent_id(&self) -> Option<&str> { self.extra.get("agent_id")?.as_str() }
+
+    /// Agent type reported by the CLI. May also be present on the main thread.
+    #[must_use]
+    pub fn agent_type(&self) -> Option<&str> { self.extra.get("agent_type")?.as_str() }
+
+    /// Event source, including user, session or system for Interrupt.
+    #[must_use]
+    pub fn source(&self) -> Option<&str> { self.extra.get("source")?.as_str() }
+
+    /// Event reason, including stop, permission_denied, rewind or other for Interrupt.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> { self.extra.get("reason")?.as_str() }
+
+    /// Interrupt transport, terminal or client when known.
+    #[must_use]
+    pub fn via(&self) -> Option<&str> { self.extra.get("via")?.as_str() }
+
+    /// Skill or slash command containing the inline shell command.
+    #[must_use]
+    pub fn command_name(&self) -> Option<&str> { self.extra.get("command_name")?.as_str() }
+
+    /// Origin of the skill or slash command.
+    #[must_use]
+    pub fn command_source(&self) -> Option<&str> { self.extra.get("command_source")?.as_str() }
+
+    /// Who initiated the skill load.
+    #[must_use]
+    pub fn invoked_by(&self) -> Option<&str> { self.extra.get("invoked_by")?.as_str() }
+
+    /// Model that was active for this hook, when supplied by the CLI.
+    #[must_use]
+    pub fn model(&self) -> Option<&str> { self.extra.get("model")?.as_str() }
+
+    /// Whether the host identified the MCP server as built in. Absence means unknown.
+    #[must_use]
+    pub fn mcp_server_built_in(&self) -> Option<bool> {
+        self.extra.get("mcp_server")?.get("built_in")?.as_bool()
+    }
+
+    /// Context window size in tokens, when supplied by the CLI.
+    #[must_use]
+    pub fn context_window_size(&self) -> Option<u64> {
+        self.extra.get("context_window")?.get("context_window_size")?.as_u64()
+    }
+}
+
 /// One entry of a `background_tasks_changed` snapshot.
 /// Source: binary `background_tasks_changed` schema
 #[derive(Debug, Clone, Deserialize)]
@@ -1577,12 +1687,16 @@ pub struct McpManifest {
     pub server_info: Option<serde_json::Value>,
 }
 
-/// All 33 hook event kinds.
+/// Hook events supported through Claude Code 2.1.345.
 /// Source: chunk-20bv8pca.js:12053–12087 (N2 array)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[non_exhaustive]
 pub enum HookEventKind {
+    /// Inline shell command while loading a skill. Matcher is the shell tool name.
+    PreSkillShellCommand,
+    /// Main turn interrupted. Matcher is the source. The CLI ignores hook output.
+    Interrupt,
     /// Before tool execution.
     PreToolUse,
     /// After tool execution.

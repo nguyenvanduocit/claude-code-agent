@@ -117,6 +117,7 @@ pub mod code_mode;
 pub mod compaction;
 pub mod fs_events;
 pub mod hooks;
+pub mod lifecycle;
 pub mod mcp;
 pub mod middleware;
 pub mod pool;
@@ -124,12 +125,14 @@ pub mod pool;
 mod process_tree;
 pub mod protocol;
 pub mod replay;
+pub mod resources;
 pub mod session;
 
 // ── Top-level re-exports ───────────────────────────────────────────────────────
 
 pub use agent::{Agent, AgentError, AgentEvent, AgentStream, TurnError, TurnResult};
 pub use hooks::HookRegistry;
+pub use lifecycle::{ChildProcess, ChildProcessEvent, SessionState, TaskEvent, TaskStage};
 pub use mcp::{SdkMcpServer, SdkTool, ToolContent, ToolContext, ToolResult};
 /// `#[claude_tool]` — enable with the `macros` feature.
 #[cfg(feature = "macros")]
@@ -137,7 +140,7 @@ pub use claude_code_agent_macros::claude_tool;
 pub use pool::{Checkout, PoolConfig, PooledSession, SessionPool};
 pub use protocol::{
     // Core messages
-    Initialize, UserMessage, ContentBlock, Priority, ToolCall,
+    Initialize, UserMessage, ContentBlock, PastedContent, Priority, ToolCall,
     // Session settings
     Autocompact, Effort, PermissionMode, PermissionPrompts, Thinking, ThinkingDisplay,
     // Inbound

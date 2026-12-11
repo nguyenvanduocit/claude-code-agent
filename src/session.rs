@@ -16,7 +16,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -94,9 +94,15 @@ pub enum SessionError {
 /// `Result` with `SessionError`.
 pub type Result<T> = std::result::Result<T, SessionError>;
 
-const STATE_RUNNING: u8 = 0;
-const STATE_CLOSING: u8 = 1;
-const STATE_DEAD: u8 = 2;
+use crate::lifecycle::SessionState;
+
+fn mark_closing(state: &watch::Sender<SessionState>) {
+    state.send_if_modified(|current| {
+        if *current != SessionState::Running { return false; }
+        *current = SessionState::Closing;
+        true
+    });
+}
 
 const STDERR_TAIL_LINES: usize = 40;
 /// After the CLI exits, how long stderr may still deliver its last lines.
@@ -195,6 +201,8 @@ pub struct McpCall {
     /// Decide the call as if the model made it (permission rules, hooks,
     /// `can_use_tool`), instead of trusting the host.
     pub check_permissions: bool,
+    /// Request the tool error payload on supported CLIs. Inspect isError on successful replies.
+    pub soft_error_result: bool,
 }
 
 /// Options of `Session::reload_plugins`.
@@ -252,6 +260,8 @@ pub struct SessionOptions {
     pub task_budget: Option<u32>,
     /// `--resume <id>`: continue an existing session's transcript.
     pub resume: Option<String>,
+    /// Opt in to resuming a session started under another account or API key.
+    pub allow_account_switch: bool,
     /// `--resume-session-at <message id>`: with `resume`, keep the transcript
     /// only up to this message.
     pub resume_session_at: Option<String>,
@@ -361,6 +371,9 @@ pub struct SessionOptions {
     /// needs at least HOME and PATH (and credentials) passed through `env`.
     /// `false` (default) inherits the parent environment, like the official SDKs.
     pub clear_env: bool,
+    /// Default deadline for background Bash commands. The CLI applies its own bounds.
+    /// An explicit BASH_DEFAULT_BACKGROUND_TIMEOUT_MS in `env` takes precedence.
+    pub bash_default_background_timeout: Option<Duration>,
     /// Extra env vars passed to the subprocess.
     pub env: Vec<(String, String)>,
 }
@@ -381,6 +394,7 @@ impl Default for SessionOptions {
             max_budget_usd: None,
             task_budget: None,
             resume: None,
+            allow_account_switch: false,
             resume_session_at: None,
             continue_conversation: false,
             fork_session: false,
@@ -423,6 +437,7 @@ impl Default for SessionOptions {
             settings: None,
             record: None,
             clear_env: false,
+            bash_default_background_timeout: None,
             env: vec![],
         }
     }
@@ -507,7 +522,7 @@ struct SessionInner {
     /// Host-initiated control requests awaiting a `control_response`.
     pending: Arc<Pending>,
     next_request_id: AtomicU64,
-    state: Arc<AtomicU8>,
+    state: watch::Sender<SessionState>,
     exit: watch::Receiver<Option<ExitInfo>>,
     pgid: Option<i32>,
     include_partial: bool,
@@ -625,6 +640,9 @@ impl Session {
         if opts.tool_search {
             cmd.env("ENABLE_TOOL_SEARCH", "1");
         }
+        if let Some(timeout) = opts.bash_default_background_timeout {
+            cmd.env("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS", timeout.as_millis().to_string());
+        }
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
@@ -692,7 +710,7 @@ impl Session {
         let fanout = Arc::new(std::sync::Mutex::new(Fanout::default()));
         let session_id = Arc::new(RwLock::new(None));
         let pending: Arc<Pending> = Arc::new(DashMap::new());
-        let state = Arc::new(AtomicU8::new(STATE_RUNNING));
+        let (state, _) = watch::channel(SessionState::Running);
         let (exit_tx, exit_rx) = watch::channel(None);
         let (reader_done_tx, reader_done) = watch::channel(false);
         let prompts = Arc::new(PromptsInFlight::default());
@@ -713,7 +731,7 @@ impl Session {
         let state2 = state.clone();
         let watchdog = tokio::spawn(async move {
             let code = exit_fut.await;
-            state2.store(STATE_DEAD, Ordering::SeqCst);
+            state2.send_replace(SessionState::Exited { code });
             let stderr = stderr_tail.await;
             let _ = exit_tx.send(Some(ExitInfo { code, stderr }));
         });
@@ -800,7 +818,7 @@ impl Session {
 
     /// Send a raw JSON line to the subprocess stdin.
     pub async fn send<T: serde::Serialize>(&self, msg: &T) -> Result<()> {
-        if self.0.state.load(Ordering::Acquire) != STATE_RUNNING {
+        if *self.0.state.borrow() != SessionState::Running {
             return Err(self.dead_error().await);
         }
         let bytes = serde_json::to_vec(msg)?;
@@ -1090,6 +1108,9 @@ impl Session {
         if opts.result_not_for_model {
             body["result_not_for_model"] = true.into();
         }
+        if opts.soft_error_result {
+            body["soft_error_result"] = true.into();
+        }
         if opts.check_permissions {
             body["check_permissions"] = true.into();
         }
@@ -1158,6 +1179,12 @@ impl Session {
     #[must_use]
     pub fn downgrade(&self) -> WeakSession {
         WeakSession(Arc::downgrade(&self.0))
+    }
+
+    /// Current lifecycle state and subsequent changes. Observers can outlive the session.
+    /// A slow receiver sees the latest state even if it missed Closing.
+    pub fn watch_state(&self) -> watch::Receiver<SessionState> {
+        self.0.state.subscribe()
     }
 
     /// Process id of the CLI (`None` for a replay).
@@ -1277,7 +1304,7 @@ impl Session {
     /// Whether the subprocess is still running.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.0.state.load(Ordering::Acquire) == STATE_RUNNING
+        *self.0.state.borrow() == SessionState::Running
     }
 
     /// End the session: close stdin and give the CLI 5 s to exit, then
@@ -1299,14 +1326,14 @@ impl Session {
 
     async fn close_here(&self) -> Option<i32> {
         self.0.closed.store(true, Ordering::Release);
-        let _ = self.0.state.compare_exchange(STATE_RUNNING, STATE_CLOSING, Ordering::SeqCst, Ordering::SeqCst);
+        mark_closing(&self.0.state);
         #[cfg(unix)]
         let pgid = self.0.pgid;
         // Before stdin closes: once the CLI exits, its tools lose the parent
         // link that finds them. Not for a CLI already reaped: its pid may
         // belong to another process by now.
         #[cfg(unix)]
-        let mut groups = if self.0.state.load(Ordering::Acquire) == STATE_DEAD {
+        let mut groups = if matches!(*self.0.state.borrow(), SessionState::Exited { .. }) {
             vec![]
         } else {
             blocking(move || tool_groups(pgid)).await
@@ -1453,13 +1480,14 @@ impl Drop for SessionInner {
     /// a host exiting right after the drop would end a thread doing it.
     /// Windows: the job (a field) ends what is in it when dropped.
     fn drop(&mut self) {
+        mark_closing(&self.state);
         #[cfg(unix)]
         if let Some(pgid) = self.pgid
             && !self.group_ended.load(Ordering::Acquire)
         {
             use nix::sys::signal::{killpg, Signal};
             let group = nix::unistd::Pid::from_raw(pgid);
-            let running = self.state.load(Ordering::Acquire) != STATE_DEAD;
+            let running = !matches!(*self.state.borrow(), SessionState::Exited { .. });
             // Read before signalling: a dead CLI's tools lose their parent link.
             let mut groups = if running { tool_groups(Some(pgid)) } else { vec![] };
             groups.push(pgid);
@@ -1487,7 +1515,7 @@ impl Drop for SessionInner {
         #[cfg(windows)]
         if lock(&self.job).is_none()
             && !self.group_ended.load(Ordering::Acquire)
-            && self.state.load(Ordering::Acquire) != STATE_DEAD
+            && !matches!(*self.state.borrow(), SessionState::Exited { .. })
         {
             let pid = self.pgid;
             if let Err(e) = std::thread::Builder::new().name("claude-session-cleanup".into()).spawn(move || kill_tree(pid)) {
@@ -1712,6 +1740,7 @@ fn cli_args(opts: &SessionOptions) -> Vec<String> {
         args.push("--worktree".into());
     }
     for (on, name) in [
+        (opts.allow_account_switch, "--allow-account-switch"),
         (opts.bare, "--bare"),
         (opts.safe_mode, "--safe-mode"),
         (opts.restricted, "--restricted"),

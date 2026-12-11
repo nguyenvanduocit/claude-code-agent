@@ -33,6 +33,7 @@ fn main() {
     match std::env::var(ROLE).as_deref() {
         Ok("cli") => tree_cli(true),
         Ok("eof_cli") => tree_cli(false),
+        Ok("activity_cli") => activity_cli(),
         Ok("merged_cli") => merged_cli(),
         Ok("mcp_cli") => mcp_cli(),
         Ok("hung_cli") => {
@@ -46,6 +47,7 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
+            rt.block_on(observe_activity());
             rt.block_on(merged_prompts_end_together());
             rt.block_on(mcp_cancel_stays_in_its_session());
             rt.block_on(hung_cli_does_not_wedge_the_session());
@@ -399,4 +401,107 @@ fn kill(pid: u32) {
 #[cfg(windows)]
 fn kill(pid: u32) {
     let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+}
+
+/// Exercise lifecycle observation with a real child, a loopback TCP connection
+/// and CLI task frames. The PID is deliberately unrelated to the task ID.
+fn activity_cli() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    client.write_all(&[3; 16384]).unwrap();
+    peer.read_exact(&mut [0; 16384]).unwrap();
+    let mut child = sleeper().spawn().unwrap();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let req = &frame["request"];
+        match req["subtype"].as_str() {
+            Some("initialize") => {
+                assert_eq!(req["askWhenAutoModeCannotCheck"], true);
+                assert!(std::env::args().any(|arg| arg == "--allow-account-switch"));
+                assert_eq!(std::env::var("BASH_DEFAULT_BACKGROUND_TIMEOUT_MS").unwrap(), "1234");
+            }
+            Some("mcp_call") => {
+                assert_eq!(req["soft_error_result"], true);
+                for subtype in ["task_started", "task_progress", "task_updated"] {
+                    emit(&serde_json::json!({"type":"system","subtype":subtype,"session_id":"unit",
+                        "run_id":"run-A","task_id":"child-task","parent_task_id":"parent",
+                        "patch":{"status":"paused"}}));
+                }
+            }
+            Some("stop_task") => {
+                assert_eq!(req["task_id"], "child-task");
+                child.kill().unwrap();
+                child.wait().unwrap();
+                emit(&serde_json::json!({"type":"system","subtype":"task_notification",
+                    "session_id":"unit","task_id":"child-task","run_id":"run-A","status":"stopped"}));
+            }
+            _ => {}
+        }
+        answer(&line);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+async fn observe_activity() {
+    use claude_code_agent::{ChildProcessEvent, McpCall, SessionState, TaskStage};
+    use claude_code_agent::resources::ResourceOptions;
+    use tokio_stream::StreamExt;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let session = Session::spawn(SessionOptions {
+            allow_account_switch: true, bash_default_background_timeout: Some(Duration::from_millis(1234)),
+            ..opts("activity_cli", &[])
+        }, Initialize { ask_when_auto_mode_cannot_check: Some(true), ..Default::default() }).await.unwrap();
+        let root = session.pid().unwrap();
+        let state = session.watch_state();
+        let mut tasks = Box::pin(session.watch_tasks());
+        let mut children = Box::pin(session.watch_children(Duration::from_millis(50)).unwrap());
+        let Some(ChildProcessEvent::Observed(child)) = children.next().await else { panic!("missing child") };
+        assert_eq!(child.parent_pid, root);
+        let mut monitor = session.process_monitor(ResourceOptions { network: true, ..Default::default() });
+        let first = monitor.sample().await.unwrap().unwrap();
+        let row = first.processes.iter().find(|p| p.process.pid == root).unwrap();
+        assert!(row.memory_bytes.unwrap() > 0);
+        assert!(row.disk.is_some() && row.cpu_time_ms.is_some() && row.cpu_percent.is_none());
+        assert!(first.processes.iter().any(|p| p.process.pid == child.pid));
+        if std::env::var_os("CLAUDE_SDK_TEST_NETWORK_COUNTERS").is_some() {
+            let net = row.network.expect("loopback connection should be visible");
+            assert!(net.received >= 16384 && net.sent >= 16384);
+        }
+        tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+        let second = monitor.sample().await.unwrap().unwrap();
+        assert!(second.processes.iter().any(|p| p.process.pid == root && p.cpu_percent.is_some()));
+        session.mcp_call("test", serde_json::json!({}), McpCall {
+            soft_error_result: true, ..Default::default()
+        }).await.unwrap();
+        for stage in [TaskStage::Started, TaskStage::Progress, TaskStage::Updated] {
+            let frame = tasks.next().await.unwrap();
+            assert_eq!(frame.stage, stage);
+            assert_eq!(frame.parent_task_id.as_deref(), Some("parent"));
+            assert_eq!(frame.run_id.as_deref(), Some("run-A"));
+            if stage == TaskStage::Updated { assert_eq!(frame.status.as_deref(), Some("paused")); }
+        }
+        session.stop_task("child-task").await.unwrap();
+        assert_eq!(tasks.next().await.unwrap().status.as_deref(), Some("stopped"));
+        loop {
+            if let ChildProcessEvent::NoLongerObserved(gone) = children.next().await.unwrap() {
+                assert_eq!((gone.pid, gone.start_time), (child.pid, child.start_time));
+                break;
+            }
+        }
+        let lean = session.process_monitor(ResourceOptions {
+            cpu: false, memory: false, disk: false, network: false,
+        });
+        let mut samples = Box::pin(lean.track(Duration::from_secs(60)).unwrap());
+        let only_identity = samples.next().await.unwrap().unwrap();
+        assert!(only_identity.processes.iter().all(|p| p.cpu_time_ms.is_none()
+            && p.memory_bytes.is_none() && p.disk.is_none() && p.network.is_none()));
+        assert_eq!(*state.borrow(), SessionState::Running);
+        session.close().await;
+        assert_eq!(*state.borrow(), SessionState::Exited { code: Some(0) });
+        assert!(children.next().await.is_none() && monitor.sample().await.unwrap().is_none());
+        assert!(samples.next().await.is_none());
+    }).await.expect("activity observer timed out");
 }

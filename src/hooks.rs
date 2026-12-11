@@ -1,4 +1,4 @@
-//! Hook registry — async Rust closures for all 33 hook event types.
+//! Hook registry — async Rust closures for all 35 hook event types.
 //!
 //! Build it before spawning and pass it in `SessionOptions::hooks`: the CLI
 //! learns which hooks exist only from the `initialize` request, so hooks

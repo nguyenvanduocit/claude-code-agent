@@ -96,9 +96,9 @@ cwd, model, permission mode and resume are process-level: cwd of the child, `--m
 
 ---
 
-## 33 Hook Types (HIGH)
+## Hook types
 
-Source: hook event array in the 2.1.328 binary (diffed 33/33 against `HookEventKind`).
+Claude Code 2.1.328 declares the first 33 events. Both 2.1.341 and 2.1.345 also deliver `Interrupt` and `PreSkillShellCommand` over stdio.
 
 ```
 PreToolUse  PostToolUse  PostToolUseFailure  PostToolBatch  Notification
@@ -107,6 +107,7 @@ SubagentStart  SubagentStop  PreCompact  PostCompact  PreModelSwitch  PostModelS
 PermissionRequest  PermissionDenied  Setup  TeammateIdle  TaskCreated  TaskCompleted
 Elicitation  ElicitationResult  ConfigChange  WorktreeCreate  WorktreeRemove
 InstructionsLoaded  CwdChanged  FileChanged  DirectoryAdded  MessageDisplay
+Interrupt  PreSkillShellCommand
 ```
 
 ### Hook Timeouts (HIGH)

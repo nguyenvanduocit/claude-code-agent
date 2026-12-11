@@ -128,6 +128,9 @@ def version_key(name: str) -> tuple:
 
 
 def newest_installed_binary() -> Path:
+    installed = shutil.which("claude")
+    if installed and not VERSIONS_DIR.is_dir():
+        return Path(installed).resolve()
     if not VERSIONS_DIR.is_dir():
         raise SystemExit(f"ERROR: {VERSIONS_DIR} not found; pass the binary path explicitly")
     candidates = [p for p in VERSIONS_DIR.iterdir() if p.is_file()]
@@ -140,6 +143,8 @@ def extract(binary: Path, out_root: Path) -> Path:
     modules, entry_id = load_module_graph(binary.read_bytes())
     if not 0 <= entry_id < len(modules):
         raise SystemExit(f"ERROR: entry id {entry_id} outside module list ({len(modules)})")
+    if not modules[entry_id]["contents"]:
+        raise SystemExit("Entry module has no embedded JavaScript source (as in Bun AOT builds).")
     version = find_version(modules[entry_id]["contents"])
     out = out_root / version
     shutil.rmtree(out, ignore_errors=True)  # output is a pure function of the binary

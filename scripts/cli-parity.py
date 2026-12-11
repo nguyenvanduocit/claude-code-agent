@@ -15,6 +15,7 @@ correctly; live runs verify behaviour.
 Usage: python3 -I scripts/cli-parity.py   (exit 1 when gaps remain)
 Run it after each Claude Code update.
 """
+import argparse
 import pathlib
 import re
 import shutil
@@ -131,37 +132,79 @@ def public_subtypes(text):
     return sorted(name for name, public in subtypes.items() if public)
 
 
+def declaration_schemas(text):
+    """Read top-level fields from the published SDK control union and user frame."""
+    union = re.search(r"^declare type SDKControlRequestInner = ([^;]+);", text, re.M)
+    if not union:
+        sys.exit("Missing SDKControlRequestInner union in --sdk-types")
+    schemas = {}
+    for name in [*union[1].split(" | "), "SDKUserMessage"]:
+        match = re.search(
+            rf"^(?:export )?declare type {re.escape(name)} = \{{(.*?)^\}}", text, re.M | re.S)
+        if not match:
+            sys.exit(f"Missing declaration for {name}")
+        body = re.sub(r"/\*.*?\*/", "", match[1], flags=re.S)
+        subtype = re.search(r"^    subtype: '([^']+)';", body, re.M)
+        if name != "SDKUserMessage" and not subtype:
+            sys.exit(f"Missing subtype in {name}")
+        fields = re.findall(r"^    (\w+)\??:", body, re.M)
+        schemas[subtype[1] if subtype else "user"] = [f for f in fields if f not in ("subtype", "type")]
+    return schemas
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk-types", type=pathlib.Path, help="sdk.d.ts from the matching official Agent SDK release")
+    args = parser.parse_args()
     src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.rs"))
     skip = ignored()
     help_text = subprocess.run(["claude", "--help"], capture_output=True, text=True).stdout
-    flags = sorted(set(re.findall(r"^\s+(?:-\w, )?(--[a-z][a-z0-9-]+)", help_text, re.M)))
+    flags = sorted(set(re.findall(r"^  (?:-\w, )?(--[a-zA-Z][a-zA-Z0-9-]*)", help_text, re.M)))
     version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip()
 
     missing_flags = [f for f in flags if f'"{f}"' not in src and f not in skip]
-    text = binary_text()
-    subtypes = public_subtypes(text)
-    missing_subtypes = [s for s in subtypes if f'"{s}"' not in src and s not in skip]
-    targets = [(s, text.find(f'c({{subtype:v("{s}")')) for s in subtypes if s not in skip]
-    targets.append(("user", text.find('c({type:v("user"),message:')))
+    missing_hooks = []
+    if args.sdk_types:
+        declarations = args.sdk_types.read_text()
+        schemas = declaration_schemas(declarations)
+        events = re.search(r"^export declare type HookEvent = ([^;]+);", declarations, re.M)
+        rust_events = re.search(r"pub enum HookEventKind \{([^}]+)\}", src)
+        if not events or not rust_events:
+            sys.exit("Cannot compare HookEvent declarations")
+        hooks = re.findall(r"'(\w+)'", events[1])
+        if not hooks:
+            sys.exit("Empty HookEvent declaration")
+        missing_hooks = sorted(set(hooks) - set(re.findall(r"^    (\w+),", rust_events[1], re.M)))
+        print(f"hooks: {len(hooks)} declared, {len(missing_hooks)} not covered")
+        for hook in missing_hooks:
+            print(f"  {hook}")
+    else:
+        text = binary_text()
+        subtypes = public_subtypes(text)
+        starts = {s: text.find(f'c({{subtype:v("{s}")') for s in subtypes if s not in skip}
+        starts["user"] = text.find('c({type:v("user"),message:')
+        schemas = {s: public_fields(text, pos) for s, pos in starts.items() if pos >= 0}
+        if not subtypes or len(schemas) != len(starts):
+            schemas = {}
+    missing_subtypes = [s for s in schemas if s != "user" and s not in skip and f'"{s}"' not in src]
     missing_fields = [
-        f"{owner}.{field}"
-        for owner, start in targets if start >= 0
-        for field in public_fields(text, start)
-        if not covered(src, field) and f"{owner}.{field}" not in skip
+        f"{owner}.{field}" for owner, fields in schemas.items() if owner not in skip
+        for field in fields if not covered(src, field) and f"{owner}.{field}" not in skip
     ]
 
     print(f"claude {version}")
     print(f"flags: {len(flags)} listed, {len(missing_flags)} not covered")
     for f in missing_flags:
         print(f"  {f}")
-    print(f"control requests: {len(missing_subtypes)} public subtypes not covered")
+    if not schemas or not flags:
+        sys.exit("Incomplete CLI scan. Supply --sdk-types with matching sdk.d.ts for an AOT binary.")
+    print(f"control requests: {len(schemas) - 1} scanned, {len(missing_subtypes)} public subtypes not covered")
     for s in missing_subtypes:
         print(f"  {s}")
     print(f"fields: {len(missing_fields)} public fields not covered")
     for f in missing_fields:
         print(f"  {f}")
-    sys.exit(1 if missing_flags or missing_subtypes or missing_fields else 0)
+    sys.exit(1 if missing_hooks or missing_flags or missing_subtypes or missing_fields else 0)
 
 
 if __name__ == "__main__":
