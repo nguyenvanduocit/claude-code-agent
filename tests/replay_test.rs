@@ -124,3 +124,23 @@ fn bash_hook_keeps_tool_and_subagent_identity_separate() {
     assert_eq!(child.agent_id(), Some("agent-2"));
     assert_eq!(child.tool_use_id.as_deref(), Some("tool-1"));
 }
+
+#[test]
+fn common_hook_metadata_is_optional_and_preserves_wire_values() {
+    use claude_code_agent::HookEventPayload;
+    let mut frame = serde_json::json!({"hook_event_name": "Stop"});
+    let empty: HookEventPayload = serde_json::from_value(frame.clone()).unwrap();
+    assert_eq!((empty.transcript_path(), empty.prompt_id(), empty.permission_mode(), empty.effort_level()),
+               (None, None, None, None));
+
+    frame["transcript_path"] = "session.jsonl".into();
+    frame["prompt_id"] = "prompt-123".into();
+    frame["permission_mode"] = "default".into();
+    frame["effort"] = serde_json::json!({"level": "future-level"});
+    let hook: HookEventPayload = serde_json::from_value(frame).unwrap();
+    assert_eq!(hook.transcript_path(), Some("session.jsonl"));
+    assert_eq!(hook.prompt_id(), Some("prompt-123"));
+    assert_eq!(hook.permission_mode(), Some("default"));
+    assert_eq!(hook.effort_level(), Some("future-level"));
+    assert_eq!(hook.extra["effort"]["level"], "future-level");
+}

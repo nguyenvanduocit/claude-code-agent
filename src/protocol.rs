@@ -1542,6 +1542,24 @@ pub struct HookEventPayload {
 }
 
 impl HookEventPayload {
+    /// Transcript path reported by the CLI for this session.
+    #[must_use]
+    pub fn transcript_path(&self) -> Option<&str> { self.extra.get("transcript_path")?.as_str() }
+
+    /// ID correlating this hook with the user prompt that triggered it.
+    #[must_use]
+    pub fn prompt_id(&self) -> Option<&str> { self.extra.get("prompt_id")?.as_str() }
+
+    /// Permission mode in effect when the hook fired.
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<&str> { self.extra.get("permission_mode")?.as_str() }
+
+    /// Effective reasoning effort for this turn, when reported by the CLI.
+    #[must_use]
+    pub fn effort_level(&self) -> Option<&str> {
+        self.extra.get("effort")?.get("level")?.as_str()
+    }
+
     /// Subagent that fired this hook, when the CLI supplies its ID.
     #[must_use]
     pub fn agent_id(&self) -> Option<&str> { self.extra.get("agent_id")?.as_str() }
