@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "claude-code-agent"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "claude-code-agent-macros"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "proc-macro2",
  "quote",
