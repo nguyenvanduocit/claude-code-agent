@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent runtime · Local monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1040px;padding:5vw 24px;background:#f6f5ef;color:#1f352e;font:15px system-ui}header,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid #c8cec4;padding-bottom:18px}h1{font:normal clamp(36px,6vw,62px) Georgia;letter-spacing:-.05em;margin:40px 0 24px}
+small,th{font:600 11px ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase}#pulse{background:#d8eddd;border-radius:40px;padding:8px 12px}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px}
+article{background:#fffefa;padding:20px;border:1px solid #deded4;border-radius:12px;min-width:0}
+article:first-child{background:#1e493b;color:#f8f6ee}strong{display:block;margin-top:16px;font:500 28px ui-monospace,monospace;overflow-wrap:anywhere}
+h2{font-size:19px;margin:40px 0 16px}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:13px 4px;border-bottom:1px solid #deded4}td{font:14px ui-monospace,monospace}td:last-child,th:last-child{text-align:right}
+.Failed,.Cancelled{color:#b54c2a}.Running{color:#2469b0}.Succeeded{color:#237352}#empty{text-align:center;padding:36px;color:#68796d}
+</style>
+<header><small>Claude Code Agent / Local</small><small id="pulse" role="status">Connecting</small></header>
+<h1>Runtime overview</h1><section id="stats"></section>
+<div class="line"><h2>Recent tasks</h2><small id="updated"></small></div>
+<table><thead><tr><th>Task ID</th><th>Phase</th><th>USD · charged / held</th></tr></thead><tbody></tbody></table>
+<div id="empty">Waiting for the first task</div>
+<script>
+const q=s=>document.querySelector(s), money=n=>(n/1e6).toLocaleString("en-US",{style:"currency",currency:"USD",maximumFractionDigits:6});
+function add(parent,tag,value){let node=document.createElement(tag);node.textContent=value;parent.append(node);return node}
+async function refresh(){
+try{
+ const res=await fetch("/metrics",{cache:"no-store"});if(!res.ok)throw Error();
+ const {metrics:m,recent}=await res.json(),stats=q("#stats"),body=q("tbody");
+ stats.replaceChildren();body.replaceChildren();
+ for(const key of ["running","queued","succeeded","failed","cancelled","tokens","spent","reserved"]){
+ const card=add(stats,"article","");add(card,"small",key);add(card,"strong",["spent","reserved"].includes(key)?money(m[key]):m[key].toLocaleString())}
+ for(const e of recent){let row=add(body,"tr","");add(row,"td",e.id.slice(0,8)).title=e.id;add(row,"td",e.phase).className=e.phase;add(row,"td",money(e.cost))}
+ q("#empty").hidden=recent.length>0;q("#pulse").textContent="● Live";q("#updated").textContent=new Date().toLocaleTimeString()
+}catch{q("#pulse").textContent="Disconnected"}finally{setTimeout(refresh,2000)}}
+refresh()
+</script></html>

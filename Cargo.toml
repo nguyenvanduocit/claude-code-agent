@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-agent"
-version = "0.10.3"
+version = "0.11.0"
 rust-version = "1.88"
 edition = "2024"
 description = "Rust SDK for supervising Claude Code sessions, subagents and process trees, with typed hooks, per-process telemetry and deterministic replay"
@@ -19,10 +19,15 @@ members = ["claude-code-agent-macros"]
 
 [features]
 default = []
+runtime = ["dep:tempfile", "dep:fs2"]
+dashboard = ["runtime", "dep:axum", "tokio/net"]
 team-pool = []
 macros  = ["dep:claude-code-agent-macros"]
 
 [dependencies]
+tempfile = { version = "3", optional = true }
+fs2 = { version = "0.4", optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 tokio        = { version = "1", features = ["rt", "process", "io-util", "sync", "time", "fs", "macros"] }
 serde        = { version = "1", features = ["derive"] }
@@ -32,7 +37,7 @@ tracing      = "0.1"
 dashmap      = "6"
 
 # Exact: generated code calls this crate's `__private` items of the same release.
-claude-code-agent-macros      = { version = "=0.10.3", path = "claude-code-agent-macros", optional = true }
+claude-code-agent-macros      = { version = "=0.11.0", path = "claude-code-agent-macros", optional = true }
 
 tokio-stream = "0.1.19"
 async-stream = "0.3.6"
@@ -49,7 +54,7 @@ win32job = "2.1"
 tokio             = { version = "1", features = ["full"] }
 anyhow            = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-claude-code-agent-macros = { version = "=0.10.3", path = "claude-code-agent-macros" }
+claude-code-agent-macros = { version = "=0.11.0", path = "claude-code-agent-macros" }
 
 [[example]]
 name = "tools"
@@ -59,3 +64,11 @@ required-features = ["macros"]
 [[test]]
 name = "fake_cli"
 harness = false
+
+[[example]]
+name = "runtime_dashboard"
+required-features = ["dashboard"]
+
+[[example]]
+name = "runtime"
+required-features = ["runtime"]

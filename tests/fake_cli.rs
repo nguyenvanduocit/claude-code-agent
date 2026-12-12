@@ -33,6 +33,8 @@ const REPLACEMENT_UUID: &str = "00000000-0000-4000-8000-000000000002";
 
 fn main() {
     match std::env::var(ROLE).as_deref() {
+        #[cfg(feature = "runtime")]
+        Ok("runtime_cli") => runtime_cli(),
         Ok("settings_cli") => settings_cli(),
         Ok("cli") => tree_cli(true),
         Ok("eof_cli") => tree_cli(false),
@@ -51,6 +53,8 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
+            #[cfg(feature = "runtime")]
+            rt.block_on(runtime_turns());
             rt.block_on(settings_handshake());
             #[cfg(feature = "team-pool")]
             rt.block_on(team_isolation());
@@ -659,4 +663,67 @@ async fn team_isolation() {
     let b = acquire("b", Duration::from_secs(10)).await.unwrap();
     assert!(matches!(acquire("b", short).await, Err(TeamPoolError::Timeout)));
     b.close().await;
+}
+
+#[cfg(feature = "runtime")]
+fn runtime_cli() {
+    use serde_json::json;
+    let args: Vec<_> = std::env::args().collect();
+    let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str());
+    assert_eq!(arg("--max-budget-usd"), Some("0.5"));
+    assert_eq!(arg("--model"), Some("opus"));
+    assert!(args.iter().all(|v| v != "--worktree"));
+    assert!(args.iter().any(|v| v == "--fork-session"));
+    assert_eq!(arg("--resume"), Some("source"));
+    assert_eq!(arg("--resume-session-at"), Some("point"));
+    handshake();
+    let mut compacted = false;
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if msg["request"]["subtype"] == "get_context_usage" {
+            emit(&json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":msg["request_id"],"response":{"totalTokens":95,"maxTokens":100}}}));
+        } else if msg["type"] == "user" {
+            let text = msg["message"]["content"][0]["text"].as_str().unwrap();
+            emit(&json!({"type":"user","isReplay":true,"uuid":msg["uuid"],"message":msg["message"]}));
+            if text.starts_with("/compact ") {
+                compacted = true;
+            } else {
+                assert!(compacted);
+            }
+            if text == "repeat" {
+                for id in ["call1","call2"] {
+                    emit(&json!({"type":"assistant","message":{"role":"assistant","content":[
+                        {"type":"tool_use","id":id,"name":"Read","input":{"file_path":"same"}}]}}));
+                }
+            }
+            emit(&json!({"type":"result","session_id":"fork","subtype":"success","result":text,
+                "total_cost_usd":0.125,"usage":{"input_tokens":10,"output_tokens":5}}));
+        } else {
+            answer(&line);
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+async fn runtime_turns() {
+    use claude_code_agent::runtime::{Checkpoint, Complexity, ContextPolicy, Error, Job, Runtime};
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts("runtime_cli", &[]);
+    options.record = Some(dir.path().join("trace.jsonl"));
+    let rt = Runtime::start(Default::default(), options).await.unwrap();
+    let mut job = Job::new("branch").branch(Checkpoint { session: "source".into(), message: Some("point".into()) });
+    job.context = Some(ContextPolicy::default());
+    job.cap = 500_000;
+    job.complexity = Complexity::Complex;
+    let result = rt.run(job.clone()).await.unwrap();
+    assert_eq!(result.session.as_deref(), Some("fork"));
+    assert_eq!(result.text, "branch");
+    let recording = claude_code_agent::replay::Recording::load(result.recording.unwrap()).await.unwrap();
+    assert_eq!(recording.turns.len(), 2);
+    assert_eq!((result.cost, result.tokens), (125_000, 15));
+    job.prompt = "repeat".into();
+    job.loop_limit = 2;
+    assert_eq!(rt.run(job).await, Err(Error::Loop));
+    rt.shutdown().await.unwrap();
 }

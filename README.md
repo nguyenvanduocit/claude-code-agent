@@ -15,7 +15,7 @@ You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session
 
 ```toml
 [dependencies]
-claude-code-agent = "0.10.3"
+claude-code-agent = "0.11.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -179,6 +179,102 @@ let opts = SessionOptions {
 
 `HookEventKind` has every Claude Code hook. These fire for Rust hooks: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `SessionStart`, `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `MessageDisplay`. Newer CLIs also deliver `Interrupt` (match `user`, `session`, or `system`) and `PreSkillShellCommand` (match the shell tool, then inspect `command_name()`). Return `HookOutput::deny_skill_shell_command(reason)` to refuse an inline shell command. On 2.1.345, callbacks can also read `model()` and `context_window_size()` when present. `CwdChanged` and `FileChanged` only reach shell hooks in your settings.
 
+## Agent runtime
+
+Enable `runtime` for scheduling, budgets, teams, checkpoints and staged edits. Enable `dashboard` to include the runtime and its read-only HTTP monitor. Both are off by default. The [offline dashboard demo](examples/runtime_dashboard.rs) prints a loopback URL and runs for 60 seconds. The [branching example](examples/runtime.rs) sends three real prompts through your authenticated CLI.
+
+```sh
+cargo run --features dashboard --example runtime_dashboard
+cargo run --features runtime --example runtime
+```
+
+```rust,no_run
+use claude_code_agent::{SessionOptions, runtime::{Budget, Config, Job, Runtime}};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Config {
+        concurrency: 2,
+        capacity: 32,
+        storage: Some("runtime.json".into()),
+        budget: Budget { daily: Some(10_000_000), ..Default::default() },
+        ..Default::default()
+    };
+    let options = SessionOptions {
+        tools: Some(vec![]),
+        record: Some("trace.jsonl".into()),
+        ..Default::default()
+    };
+    let rt = Runtime::start(config, options).await?;
+    let mut job = Job::new("Suggest three ways to test a bounded queue.");
+    job.owner = "project-a".into();
+    job.priority = 10;
+    job.timeout = Duration::from_secs(120);
+    job.cap = 500_000;
+    let task = rt.submit(job).await?;
+    println!("Task {}", task.id());
+    let answer = task.join().await;
+    rt.shutdown().await?;
+    println!("{}", answer?.text);
+    Ok(())
+}
+```
+
+### Scheduling, budgets and recovery
+
+- A single scheduler admits higher priorities first and equal priorities FIFO. A job's timeout includes `delay` and time in the queue. Use `pause(true)` to suspend dispatch. `run(job)` cancels on drop. A submitted task outlives its handle and supports explicit `cancel()`. Shutdown rejects new jobs, cancels queued work and drains running jobs.
+- One dollar is 1,000,000 micro-USD. The scheduler reserves `Job::cap` before dispatch against the total, owner and UTC-day limits. It passes the cap to Claude Code and settles the CLI's reported cost, rounded up. A missing cost or failed, interrupted or cancelled active attempt conservatively retains the reservation. An unstarted job costs nothing. Reported costs can exceed estimates. These controls do not replace provider billing limits.
+- `Router` picks a tier using the prompt length and budget headroom. Set `Job::complexity` to provide a hint or `Job::model` to pin a model. `run_checked` retries a rejected answer once with escalation. Use it for read-only tasks. Set `loop_limit` to stop consecutive identical tool calls. Detection occurs when the CLI reports the calls, so it cannot undo previous operations.
+- `Config::storage` enables an exclusively locked JSON snapshot. The parent directory must exist. The file contains plaintext prompts, outputs, paths and scoped memory. Keep it private and outside any edited tree. Each transition rewrites the complete retained history. This backend suits bounded local workloads. Reopening it recovers pending jobs and makes completed results available through `rt.task(id)`. Running jobs and pending temporary workspaces become `Interrupted`. Check external effects before resubmitting. Reapply policy configuration at startup.
+- Use `remember(scope, key, value)` and `recall(scope)` for explicit project memory. The host chooses which entries to put in prompts. `Runtime::with_executor` accepts an async function for a custom backend. Honor the routed model, working directory and cap, and report per-attempt cost. `Runtime::start` runs a fresh CLI per job.
+
+### Sessions, teams and evaluation
+
+| Goal | API |
+| --- | --- |
+| Fork without a Git worktree | `Job::new(text).branch(output.checkpoint()?)` or `Checkpoint::fork`. Forks share files. Use read-only tools for parallel exploration. |
+| Revisit a turn | Load `Output::recording` using `replay::Recording::load`. Use zero-based `at_turn(i)`, `replay_from(i, false)` or `checkpoint(i)`. The latter needs an assistant UUID. |
+| Preserve context | `ContextPolicy::maintain` checks CLI context usage and runs a compact turn with retention instructions at the threshold. Set `job.context` for automatic checks before a resumed prompt. |
+| Transfer a task | `Handoff::from_output` packages the objective, result and next steps. `resume(false)` starts from that package. `resume(true)` also forks the saved transcript. |
+| Coordinate roles | Add named roles to `Team` and run `Sequential`, `Parallel`, `Race`, `Debate`, `Consensus`, `Supervisor`, `Critic`, `MapReduce` or `Tournament`. Each role and round consumes a job reservation. |
+| Exchange typed messages | Register a receiver per name with `Mailbox<T>`. `send` awaits capacity and returns an acknowledgement receiver. The consuming worker calls `Letter::acknowledge`. |
+| Select a result | `rt.best_of(job, n, score)` selects the highest finite score, breaking ties by candidate order. Use `best_proposal` for file edits. |
+| Compare models | `rt.evaluate(&cases, &models, runs, score)` reports mean score, completion count, cost, execution time and tokens. Failures contribute zero to the score. |
+
+JSONL replay does not run tools. A live fork also requires the original persisted CLI transcript in the same project. A checkpoint without a message UUID follows the transcript tip. Transcript navigation does not restore files. Use a snapshot or reversible patch separately.
+
+### Transactions, approvals and monitoring
+
+```rust,no_run
+use claude_code_agent::runtime::{Job, Runtime, Validation};
+use std::time::Duration;
+
+async fn reviewed_change(rt: &Runtime) -> anyhow::Result<()> {
+    let tests = Validation {
+        program: "cargo".into(),
+        args: vec!["test".into(), "--locked".into()],
+        timeout: Duration::from_secs(120),
+    };
+    let proposal = rt.propose("./project", Job::new("Fix the failing parser test"), &[tests]).await?;
+    for change in proposal.patch.changes() {
+        println!("{}", change.path.display());
+    }
+    // Commit only after host review. Dropping the proposal discards it.
+    let committed = proposal.commit().await?;
+    let _undo = committed.patch.inverse();
+    Ok(())
+}
+```
+
+`transaction` validates and commits directly. `best_proposal` validates independent copies and returns only the winning proposal. `Snapshot::diff` tracks bytes and permissions. `Patch::merge` accepts disjoint or identical edits and rejects competing edits to the same file. Commit checks the baseline, replaces individual files and attempts rollback on error. Multi-file commits are not crash-atomic. Exclude concurrent external writers during commit.
+
+Staging copies regular files into a temporary directory and skips `.git`, `target` and `node_modules`. Symlinks and special files are rejected. Empty directories and validation artifacts are not included. Validation commands run without a shell. The working directory provides no sandbox. Absolute paths, external services, installed hooks and child processes can have effects beyond the copy.
+
+`ApprovalQueue::new` gives the host a bounded operator inbox. Use `run_approved` before dispatch, `Proposal::approve` before commit, or `tool_handler()` for CLI tool permission prompts. A dropped or expired approval fails closed. The CLI only asks about tools requiring permission under its own rules.
+
+`subscribe()` broadcasts task events. Use `metrics()` and `history()` to refresh after lag. With the dashboard feature, keep the handle returned by `rt.dashboard("127.0.0.1:0".parse()?).await?` alive. The page polls `/metrics` every two seconds. Local processes can see task IDs, phases, aggregate usage and charges. There are no prompts, outputs or task controls in the HTTP response.
+
 ## Observing sessions and their processes
 
 `session.watch_state()` returns a Tokio watch receiver with `Running`, `Closing`, or `Exited { code }`. It retains the latest state for late subscribers. `session.watch_tasks()` streams Claude's task starts, progress, updates and terminal notifications, including between turns. Use `(session_id, task_id, run_id)` to distinguish executions of a resumed task. A start frame can supply `parent_task_id` for nested work. Pass the Claude task ID to `stop_task()` or `task_output()`.
@@ -295,7 +391,7 @@ Enable the optional `team-pool` feature to give each member an independent queue
 
 ```toml
 [dependencies]
-claude-code-agent = { version = "0.10.3", features = ["team-pool"] }
+claude-code-agent = { version = "0.11.0", features = ["team-pool"] }
 ```
 
 Resolve the member ID from the authenticated user in your application. Supply a separate CLI environment, working directory and recording path for each member. The host handles sign-in. Register members at startup, then share the registry with `Arc<TeamPool>`.
@@ -355,8 +451,8 @@ Runnable programs for each feature are in `examples/`.
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.10.3 -m v0.10.3
-git push origin v0.10.3
+git tag -a v0.11.0 -m v0.11.0
+git push origin v0.11.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.

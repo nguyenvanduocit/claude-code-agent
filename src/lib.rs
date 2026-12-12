@@ -126,6 +126,8 @@ mod process_tree;
 pub mod protocol;
 pub mod replay;
 pub mod resources;
+#[cfg(feature = "runtime")]
+pub mod runtime;
 pub mod session;
 #[cfg(feature = "team-pool")]
 mod team;

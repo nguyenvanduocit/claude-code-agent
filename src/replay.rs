@@ -74,6 +74,10 @@ impl Recording {
 /// Use the same `include_partial` as the recording.
 pub async fn replay(path: impl AsRef<Path>, opts: SessionOptions) -> Result<Session> {
     let recording = Recording::load(path).await?;
+    connect_recording(recording, opts).await
+}
+
+pub(crate) async fn connect_recording(recording: Recording, opts: SessionOptions) -> Result<Session> {
     let record = crate::session::open_record(&opts).await?;
     let (host, cli) = tokio::io::duplex(1 << 16);
     let (host_out, host_in) = tokio::io::split(host);
