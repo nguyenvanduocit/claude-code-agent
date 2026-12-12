@@ -21,7 +21,6 @@ members = ["claude-code-agent-macros"]
 default = []
 runtime = ["dep:tempfile", "dep:fs2"]
 dashboard = ["runtime", "dep:axum", "tokio/net"]
-team-pool = []
 macros  = ["dep:claude-code-agent-macros"]
 
 [dependencies]

@@ -385,37 +385,6 @@ let fast = pool.acquire_with(Checkout { model: Some("haiku".into()), ..Default::
 
 Dropping a pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
 
-## Team pools
-
-Enable the optional `team-pool` feature to give each member an independent queue, concurrency limit and cooldown.
-
-```toml
-[dependencies]
-claude-code-agent = { version = "0.11.0", features = ["team-pool"] }
-```
-
-Resolve the member ID from the authenticated user in your application. Supply a separate CLI environment, working directory and recording path for each member. The host handles sign-in. Register members at startup, then share the registry with `Arc<TeamPool>`.
-
-```rust
-use claude_code_agent::{Checkout, PoolConfig, PooledSession, TeamPool, TeamPoolError};
-use std::time::Duration;
-
-fn registry(alice: PoolConfig, bob: PoolConfig) -> Result<TeamPool, TeamPoolError> {
-    let mut team = TeamPool::default();
-    team.register("alice".into(), alice)?;
-    team.register("bob".into(), bob)?;
-    Ok(team)
-}
-
-async fn checkout(team: &TeamPool, member: &str) -> Result<PooledSession, TeamPoolError> {
-    team.acquire(member, Checkout::default(), Duration::from_secs(30)).await
-}
-```
-
-When your host receives a 15-second retry delay for Alice, call `team.retry_after("alice", Duration::from_secs(15))?`. Alice’s next checkout waits for that delay and available capacity. Bob’s queue proceeds independently. Overlapping delays use the latest deadline. The checkout timeout includes waiting, session reset and CLI startup.
-
-Keep the returned `PooledSession` alive until the turn and all uses of its session finish. The host decides whether a previously submitted prompt is safe to repeat. Each checkout stays with its registered member.
-
 ## Testing without the CLI
 
 Record a live session once, then replay it in tests with no process and no API cost:

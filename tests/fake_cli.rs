@@ -56,8 +56,6 @@ fn main() {
             #[cfg(feature = "runtime")]
             rt.block_on(runtime_turns());
             rt.block_on(settings_handshake());
-            #[cfg(feature = "team-pool")]
-            rt.block_on(team_isolation());
             rt.block_on(observe_activity());
             rt.block_on(merged_prompts_end_together());
             rt.block_on(mcp_cancel_stays_in_its_session());
@@ -642,27 +640,6 @@ async fn settings_handshake() {
         assert_eq!(sent["settings"], settings);
         session.close().await;
     }
-}
-
-#[cfg(feature = "team-pool")]
-async fn team_isolation() {
-    use claude_code_agent::{Checkout, PoolConfig, TeamPool, TeamPoolError};
-    let mut team = TeamPool::default();
-    let mut options = opts("settings_cli", &[(WHO, "argv".into())]);
-    options.settings = Some(serde_json::json!({"outputStyle":"fixture"}));
-    let config = PoolConfig { max_sessions: 1, options };
-    team.register("a".into(), config.clone()).unwrap();
-    team.register("b".into(), config.clone()).unwrap();
-    assert!(matches!(team.register("a".into(), config), Err(TeamPoolError::DuplicateMember)));
-    let short = Duration::from_millis(30);
-    let acquire = |id, timeout| team.acquire(id, Checkout::default(), timeout);
-    assert!(matches!(acquire("missing", short).await, Err(TeamPoolError::UnknownMember)));
-    team.retry_after("a", Duration::from_secs(60)).unwrap();
-    team.retry_after("a", Duration::ZERO).unwrap();
-    assert!(matches!(acquire("a", short).await, Err(TeamPoolError::Timeout)));
-    let b = acquire("b", Duration::from_secs(10)).await.unwrap();
-    assert!(matches!(acquire("b", short).await, Err(TeamPoolError::Timeout)));
-    b.close().await;
 }
 
 #[cfg(feature = "runtime")]

@@ -12,9 +12,8 @@ Trace a wire value through parsing, dispatch and a user-visible result. Check in
 scripts/cli-parity-ignore.txt and look for an existing API, test or alternate explanation that could
 disprove your hypothesis. Prioritize incorrect behavior, data loss and backwards compatibility.
 For each observation cite the file and symbol or command and its actual result. Record counterevidence.
-Check both default and feature-gated entry points. For team-pool, examine per-member isolation,
-checkout deadlines and concurrent cooldowns. For startup settings, check acknowledgement and legacy
-CLI behavior. Identify which public docs and regressions a fix would need.
+Check both default and feature-gated entry points. For startup settings, check acknowledgement
+and legacy CLI behavior. Identify which public docs and regressions a fix would need.
 Decide fix for one evidenced, backwards-compatible patch with a discriminating regression test;
 defer for a concrete unresolved risk (identify the missing observation); otherwise skip.
 Do not edit the checkout. Return the requested JSON. Keep reports free of environment data and secrets.
