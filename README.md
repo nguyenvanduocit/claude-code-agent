@@ -11,13 +11,11 @@ A Rust SDK for applications that supervise Claude Code. Keep a CLI session alive
 
 Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launches the selected executable unchanged. A successful stream-JSON handshake opens the session. `session.cli_version()` reports the version for diagnostics.
 
-The API changes below are on `main` and postdate 0.12.0. To try them from Cargo, use `claude-code-agent = { git = "https://github.com/nguyenvanduocit/claude-code-agent", branch = "main" }`.
-
 ## Install
 
 ```toml
 [dependencies]
-claude-code-agent = "0.12.0"
+claude-code-agent = "0.13.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -586,8 +584,8 @@ Remove the `code_mode` option and any binary patch or version error handling. Us
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.12.0 -m v0.12.0
-git push origin v0.12.0
+git tag -a v0.13.0 -m v0.13.0
+git push origin v0.13.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
