@@ -7,7 +7,7 @@
 //! identifies orphans that retain their inherited environment.
 #![cfg(unix)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One row of the process table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub(crate) struct Proc {
     pub(crate) pid: i32,
     pub(crate) ppid: i32,
     pub(crate) pgid: i32,
+    /// Start time in seconds since the Unix epoch; 0 when not known.
+    pub(crate) start: u64,
 }
 
 /// Process groups of `root`'s descendants, without `root`'s own group,
@@ -23,8 +25,13 @@ pub(crate) fn descendant_groups(table: &[Proc], root: i32, exclude: i32) -> Vec<
     let mut groups = vec![];
     let mut seen = HashSet::from([root]);
     let mut frontier = vec![root];
+    // One pass over the table, not one per descendant.
+    let mut children = HashMap::<i32, Vec<&Proc>>::new();
+    for p in table {
+        children.entry(p.ppid).or_default().push(p);
+    }
     while let Some(parent) = frontier.pop() {
-        for p in table.iter().filter(|p| p.ppid == parent) {
+        for p in children.remove(&parent).unwrap_or_default() {
             if !seen.insert(p.pid) {
                 continue;
             }
@@ -43,7 +50,7 @@ pub(crate) fn parse_ps(out: &str) -> Vec<Proc> {
         .filter_map(|line| {
             let mut n = line.split_whitespace().map(str::parse::<i32>);
             match (n.next(), n.next(), n.next()) {
-                (Some(Ok(pid)), Some(Ok(ppid)), Some(Ok(pgid))) => Some(Proc { pid, ppid, pgid }),
+                (Some(Ok(pid)), Some(Ok(ppid)), Some(Ok(pgid))) => Some(Proc { pid, ppid, pgid, start: 0 }),
                 _ => None,
             }
         })
@@ -59,11 +66,12 @@ pub(crate) fn parse_proc_stat(stat: &str) -> Option<Proc> {
     let _state = rest.next()?;
     let ppid = rest.next()?.parse().ok()?;
     let pgid = rest.next()?.parse().ok()?;
-    Some(Proc { pid, ppid, pgid })
+    Some(Proc { pid, ppid, pgid, start: 0 })
 }
 
 /// The process table of this machine; empty when it cannot be read.
-/// Blocking: Linux reads `/proc`, elsewhere this runs `ps`.
+/// Blocking: Linux reads `/proc`; elsewhere the table comes from the OS
+/// through `sysinfo`, and from `ps` only when that yields nothing.
 pub(crate) fn snapshot() -> Vec<Proc> {
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -72,6 +80,13 @@ pub(crate) fn snapshot() -> Vec<Proc> {
             .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
             .filter_map(|stat| parse_proc_stat(&stat))
             .collect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let table = snapshot_from_os();
+        if !table.is_empty() {
+            return table;
+        }
     }
     let ps = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,pgid="])
@@ -85,6 +100,26 @@ pub(crate) fn snapshot() -> Vec<Proc> {
             vec![]
         }
     }
+}
+
+/// Parent links from `sysinfo`, group ids from `getpgid`: no `ps` process to
+/// start. A process whose group cannot be read gets group 0, which
+/// `descendant_groups` never signals.
+#[cfg(not(target_os = "linux"))]
+fn snapshot_from_os() -> Vec<Proc> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let pid = i32::try_from(pid.as_u32()).ok()?;
+            let ppid = process.parent().and_then(|p| i32::try_from(p.as_u32()).ok())?;
+            let pgid = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid))).map_or(0, nix::unistd::Pid::as_raw);
+            Some(Proc { pid, ppid, pgid, start: process.start_time() })
+        })
+        .collect()
 }
 
 /// An inherited nonce keeps reparented children identifiable without guessing
@@ -116,18 +151,29 @@ impl SessionMarker {
     /// Only inspect recently orphaned candidates of our uid, then recheck
     /// the nonce on each signal. Never signal an orphan's whole process group.
     pub(crate) fn signal_orphans(&self, signal: nix::sys::signal::Signal) -> bool {
-        let found = self.signal_by_environment(signal);
+        self.signal_orphans_in(&snapshot(), signal)
+    }
+
+    /// `signal_orphans` on a process table the caller already read.
+    pub(crate) fn signal_orphans_in(&self, table: &[Proc], signal: nix::sys::signal::Signal) -> bool {
+        let found = self.signal_by_environment(table, signal);
         #[cfg(target_os = "macos")]
         let found = found | self.shell.as_ref().is_some_and(|shell| shell.signal(signal));
         found
     }
 
-    fn signal_by_environment(&self, signal: nix::sys::signal::Signal) -> bool {
+    fn signal_by_environment(&self, table: &[Proc], signal: nix::sys::signal::Signal) -> bool {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let mut sys = System::new();
         let basic = ProcessRefreshKind::nothing().without_tasks();
         let orphans: Vec<_> =
-            snapshot().into_iter().filter(|p| p.ppid == 1 && p.pid > 1).map(|p| Pid::from_u32(p.pid as u32)).collect();
+            // A table that knows start times rules out the processes older
+            // than this session without reading anything more about them.
+            table
+                .iter()
+                .filter(|p| p.ppid == 1 && p.pid > 1 && (p.start == 0 || p.start >= self.started))
+                .map(|p| Pid::from_u32(p.pid as u32))
+                .collect();
         if orphans.is_empty() {
             return false;
         }
@@ -233,6 +279,6 @@ mod tests {
     #[test]
     fn reads_proc_stat_with_odd_comm() {
         let row = parse_proc_stat("123 (a) b (c)) S 45 67 67 0 -1");
-        assert_eq!(row, Some(Proc { pid: 123, ppid: 45, pgid: 67 }));
+        assert_eq!(row, Some(Proc { pid: 123, ppid: 45, pgid: 67, start: 0 }));
     }
 }

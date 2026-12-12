@@ -3,7 +3,7 @@
 //!   `reader_task`   — reads stdout; answers CLI control requests (hooks,
 //!                   `can_use_tool`, `mcp_message`), routes control responses to
 //!                   waiters, fans every other frame out to all subscribers
-//!                   (one unbounded channel each: no frame is ever dropped)
+//!                   (lossless by default, bounded for opt-in observers)
 //!   `writer_task`   — drains the stdin channel into the subprocess
 //!   `watchdog_task` — waits for exit, marks the session dead, keeps stderr tail
 //!
@@ -97,6 +97,11 @@ fn mark_closing(state: &watch::Sender<SessionState>) {
 }
 
 const STDERR_TAIL_LINES: usize = 40;
+/// Longest stderr line kept in the tail.
+const STDERR_TAIL_LINE_BYTES: usize = 8 * 1024;
+/// Longest stderr line read; the rest of a longer one is discarded, so
+/// `on_stderr` gets its first 64 KiB.
+const STDERR_LINE_BYTES: usize = 64 * 1024;
 /// After the CLI exits, how long stderr may still deliver its last lines.
 const STDERR_LINGER: Duration = Duration::from_millis(500);
 /// After the CLI's exit is recorded, how long stdout may stay silent before
@@ -106,6 +111,8 @@ const STDOUT_LINGER: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 const GROUP_GRACE: Duration = Duration::from_secs(2);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Consecutive runtime MCP updates of unknown outcome a session accepts.
+const MAX_UNCERTAIN_MCP_UPDATES: usize = 3;
 /// Default of `SessionOptions::control_timeout`.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `close()` waits after closing stdin, and after each signal.
@@ -393,6 +400,11 @@ pub struct SessionOptions {
     pub bash_default_background_timeout: Option<Duration>,
     /// Extra env vars passed to the subprocess.
     pub env: Vec<(String, String)>,
+    /// Longest stdout line (one frame) accepted from the CLI, in bytes.
+    /// A longer line is not a frame this SDK could hold in memory safely:
+    /// the session stops reading and ends as if stdout had closed.
+    /// Default 256 MiB; `None` removes the limit.
+    pub max_frame_bytes: Option<usize>,
 }
 
 // Environment, arguments, settings and MCP configuration can contain credentials.
@@ -468,6 +480,7 @@ impl Default for SessionOptions {
             clear_env: false,
             bash_default_background_timeout: None,
             env: vec![],
+            max_frame_bytes: Some(256 << 20),
         }
     }
 }
@@ -478,12 +491,31 @@ impl Default for SessionOptions {
 /// CLI's stdout has ended.
 pub type EventRx = mpsc::UnboundedReceiver<Arc<InboundMessage>>;
 
+/// A bounded observer. After overflow, drain queued frames and check
+/// [Self::lagged] to distinguish a disconnect from normal EOF.
+pub struct BoundedEvents {
+    rx: mpsc::Receiver<Arc<InboundMessage>>,
+    overflow: Arc<AtomicBool>,
+}
+
+impl BoundedEvents {
+    /// Receive the next buffered frame, or None once disconnected.
+    pub async fn recv(&mut self) -> Option<Arc<InboundMessage>> {
+        self.rx.recv().await
+    }
+    /// True when a full queue caused the reader to disconnect this observer.
+    pub fn lagged(&self) -> bool {
+        self.overflow.load(Ordering::Acquire)
+    }
+}
+
 /// Subscribers of the reader task. `ended` turns new subscriptions into
 /// already-closed receivers once stdout is gone.
 #[derive(Default)]
 struct Fanout {
     code_mode_active: Option<bool>,
     subs: Vec<mpsc::UnboundedSender<Arc<InboundMessage>>>,
+    observers: Vec<(mpsc::Sender<Arc<InboundMessage>>, Arc<AtomicBool>)>,
     ended: bool,
 }
 
@@ -555,7 +587,7 @@ struct SessionInner {
     session_id: Arc<RwLock<Option<String>>>,
     /// `None` after `close()`; dropping the last sender ends the writer task,
     /// which closes the CLI's stdin.
-    stdin_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    stdin_tx: Mutex<Option<mpsc::Sender<Outbound>>>,
     fanout: Arc<std::sync::Mutex<Fanout>>,
     /// Host-initiated control requests awaiting a `control_response`.
     pending: Arc<Pending>,
@@ -592,7 +624,8 @@ struct SessionInner {
 struct Responder {
     /// Weak: only the Session keeps stdin open, so dropping or closing the
     /// Session ends the CLI even while the reader task is still running.
-    stdin_tx: mpsc::WeakSender<Vec<u8>>,
+    stdin_tx: mpsc::WeakSender<Outbound>,
+    stdin_budget: Arc<tokio::sync::Semaphore>,
     hooks: HookRegistry,
     can_use_tool: Option<CanUseTool>,
     on_elicitation: Option<OnElicitation>,
@@ -602,6 +635,9 @@ struct Responder {
     /// Servers set later with `Session::set_mcp_servers`.
     dynamic_mcp_servers: RwLock<Vec<SdkMcpServer>>,
     dynamic_grants: Option<RwLock<Vec<String>>>,
+    /// Runtime server updates in a row whose outcome is unknown (timed out
+    /// or cancelled). Each keeps one more generation of servers answering.
+    uncertain_mcp_updates: std::sync::atomic::AtomicUsize,
     /// Running handlers of CLI control requests, by request id, so a
     /// `control_cancel_request` can stop them.
     in_flight: DashMap<String, tokio::task::AbortHandle>,
@@ -762,7 +798,8 @@ impl Session {
             #[cfg(windows)]
             job,
         } = transport;
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Outbound>(256);
+        let stdin_budget = Arc::new(tokio::sync::Semaphore::new(STDIN_QUEUE_BYTES));
         let fanout = Arc::new(std::sync::Mutex::new(Fanout::default()));
         let session_id = Arc::new(RwLock::new(None));
         let pending: Arc<Pending> = Arc::new(DashMap::new());
@@ -773,7 +810,7 @@ impl Session {
 
         let writer = tokio::spawn(async move {
             let mut w = BufWriter::new(stdin);
-            while let Some(bytes) = stdin_rx.recv().await {
+            while let Some(Outbound { bytes, _budget }) = stdin_rx.recv().await {
                 if w.write_all(&bytes).await.is_err()
                     || w.write_all(b"\n").await.is_err()
                     || w.flush().await.is_err()
@@ -794,6 +831,7 @@ impl Session {
 
         let responder = Arc::new(Responder {
             stdin_tx: stdin_tx.downgrade(),
+            stdin_budget,
             hooks: opts.hooks.clone(),
             can_use_tool: opts.can_use_tool.clone(),
             on_elicitation: opts.on_elicitation.clone(),
@@ -801,6 +839,7 @@ impl Session {
             mcp_servers: opts.mcp_servers.iter().map(SdkMcpServer::for_session).collect(),
             dynamic_mcp_servers: RwLock::new(vec![]),
             dynamic_grants: opts.dynamic_mcp_permissions.then(|| RwLock::new(vec![])),
+            uncertain_mcp_updates: std::sync::atomic::AtomicUsize::new(0),
             in_flight: DashMap::new(),
             session_id: session_id.clone(),
         });
@@ -813,6 +852,7 @@ impl Session {
             prompts: prompts.clone(),
             responder: responder.clone(),
             done: reader_done_tx,
+            max_frame: opts.max_frame_bytes,
         }));
 
         let session = Session(Arc::new(SessionInner {
@@ -882,9 +922,8 @@ impl Session {
         if *self.0.state.borrow() != SessionState::Running {
             return Err(self.dead_error().await);
         }
-        let bytes = serde_json::to_vec(msg)?;
         let tx = self.0.stdin_tx.lock().await.clone().ok_or(SessionError::Closed)?;
-        tx.send(bytes).await.map_err(|_| SessionError::Closed)
+        enqueue(&tx, &self.0.responder.stdin_budget, msg).await
     }
 
     /// Send a host → CLI control request and wait for its response payload.
@@ -1132,6 +1171,12 @@ impl Session {
             }
         }
         let _update = self.0.mcp_update.lock().await;
+        // After an update with an unknown outcome, the servers of both sides
+        // keep answering. A CLI that leaves update after update unanswered
+        // would make that set grow without end.
+        if responder.uncertain_mcp_updates.load(Ordering::Acquire) >= MAX_UNCERTAIN_MCP_UPDATES {
+            return Err(invalid("runtime MCP servers are in an unknown state after repeated timeouts; start a new session"));
+        }
         let set_grants = |new| {
             responder.dynamic_grants.as_ref().map(|lock| {
                 std::mem::replace(&mut *lock.write().unwrap_or_else(std::sync::PoisonError::into_inner), new)
@@ -1162,6 +1207,7 @@ impl Session {
         let reply = self.request_with_timeout(&body, self.0.control_timeout).await;
         match &reply {
             Ok(response) => {
+                responder.uncertain_mcp_updates.store(0, Ordering::Release);
                 *write() = next;
                 if response.get("errors").is_none_or(|e| e.is_null() || e.as_object().is_some_and(|o| o.is_empty())) {
                     set_grants(allowed);
@@ -1172,7 +1218,9 @@ impl Session {
                 set_grants(previous_grants);
             }
             // Unknown whether the CLI switched: both keep answering.
-            Err(_) => {}
+            Err(_) => {
+                responder.uncertain_mcp_updates.fetch_add(1, Ordering::AcqRel);
+            }
         }
         reply
     }
@@ -1420,9 +1468,27 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut fanout = lock(&self.0.fanout);
         if !fanout.ended {
+            // The reader drops closed subscribers only when a frame arrives;
+            // an idle session must not collect them.
+            fanout.subs.retain(|tx| !tx.is_closed());
             fanout.subs.push(tx);
         }
         rx
+    }
+
+    /// Buffer up to `capacity` frames, then disconnect this observer on overflow.
+    /// Other subscribers and the CLI reader continue without waiting.
+    /// Zero capacity is rounded up to one.
+    #[must_use]
+    pub fn subscribe_bounded(&self, capacity: usize) -> BoundedEvents {
+        let (tx, rx) = mpsc::channel(capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let mut fanout = lock(&self.0.fanout);
+        if !fanout.ended {
+            fanout.observers.retain(|(tx, _)| !tx.is_closed());
+            fanout.observers.push((tx, overflow.clone()));
+        }
+        BoundedEvents { rx, overflow }
     }
 
     /// Current session id — known once the CLI emits its first `system`
@@ -1630,17 +1696,34 @@ impl Session {
             .unwrap_or("?")
             .to_string();
 
+        let envelope = OutboundControlRequest { kind: "control_request", request_id: &request_id, request: body };
+        self.exchange(&request_id, subtype, timeout, &envelope).await
+    }
+
+    // A top-level stream-json frame with a regular control_response acknowledgement.
+    #[cfg(feature = "multi-account")]
+    pub(crate) async fn switch_account(&self, token: &str) -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let frame = serde_json::json!({
+            "type": "update_environment_variables", "request_id": id,
+            "variables": { "CLAUDE_CODE_OAUTH_TOKEN": token }
+        });
+        self.exchange(&id, "update_environment_variables".into(), self.0.control_timeout, &frame).await.map(|_| ())
+    }
+
+    async fn exchange<T: serde::Serialize>(
+        &self, request_id: &str, subtype: String, timeout: Duration, envelope: &T,
+    ) -> Result<serde_json::Value> {
         // Register before writing so a fast response cannot arrive unmatched.
         let (tx, rx) = oneshot::channel();
-        self.0.pending.insert(request_id.clone(), tx);
+        self.0.pending.insert(request_id.to_owned(), tx);
         // Unregisters on every exit, including the caller dropping this future.
-        let _registered = PendingGuard { pending: &self.0.pending, request_id: &request_id };
+        let _registered = PendingGuard { pending: &self.0.pending, request_id };
         // The reader marks `ended` before it drops all waiters; a request
         // registered after that would never be answered.
         if lock(&self.0.fanout).ended {
             return Err(self.dead_error().await);
         }
-        let envelope = OutboundControlRequest { kind: "control_request", request_id: &request_id, request: body };
         // The write counts against the timeout too: a hung CLI stops
         // reading stdin, and the pipe fills.
         let exchange = async {
@@ -1676,6 +1759,46 @@ impl Session {
     }
 }
 
+/// A frame queued for the CLI's stdin, with its share of the byte budget.
+struct Outbound {
+    bytes: Vec<u8>,
+    _budget: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Bytes that may wait in a session's stdin queue. The queue also holds at
+/// most 256 frames, but frames differ in size by orders of magnitude.
+const STDIN_QUEUE_BYTES: usize = 64 << 20;
+
+/// Counts the bytes of a serialization without keeping them.
+struct ByteCount(usize);
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Queue `msg` for stdin. The frame is measured first and serialized only
+/// once the queue has room for it, both in bytes and in frames: senders
+/// waiting on a stalled CLI hold no copy of their frame. A frame larger
+/// than the whole budget waits for an empty queue.
+async fn enqueue<T: serde::Serialize>(
+    tx: &mpsc::Sender<Outbound>, budget: &Arc<tokio::sync::Semaphore>, msg: &T,
+) -> Result<()> {
+    let mut size = ByteCount(0);
+    serde_json::to_writer(&mut size, msg)?;
+    let share = u32::try_from(size.0.min(STDIN_QUEUE_BYTES)).unwrap_or(u32::MAX);
+    let _budget = budget.clone().acquire_many_owned(share).await.map_err(|_| SessionError::Closed)?;
+    let slot = tx.reserve().await.map_err(|_| SessionError::Closed)?;
+    let mut bytes = Vec::with_capacity(size.0);
+    serde_json::to_writer(&mut bytes, msg)?;
+    slot.send(Outbound { bytes, _budget });
+    Ok(())
+}
+
 /// Removes a control request's `pending` entry when dropped.
 struct PendingGuard<'a> {
     pending: &'a Pending,
@@ -1707,15 +1830,19 @@ impl Drop for SessionInner {
             use nix::sys::signal::{killpg, Signal};
             let group = nix::unistd::Pid::from_raw(pgid);
             let running = !matches!(*self.state.borrow(), SessionState::Exited { .. });
-            // Read before signalling: a dead CLI's tools lose their parent link.
-            let mut groups = if running { tool_groups(Some(pgid)) } else { vec![] };
+            // Read before signalling: a dead CLI's tools lose their parent
+            // link. One table serves the tools and the orphans.
+            let marker = lock(&self.marker).take();
+            let table = crate::process_tree::snapshot();
+            let host = nix::unistd::getpgrp().as_raw();
+            let mut groups =
+                if running { crate::process_tree::descendant_groups(&table, pgid, host) } else { vec![] };
             groups.push(pgid);
             for &g in &groups {
                 let _ = killpg(nix::unistd::Pid::from_raw(g), Signal::SIGTERM);
             }
-            let marker = lock(&self.marker).take();
             if let Some(marker) = &marker {
-                marker.signal_orphans(Signal::SIGTERM);
+                marker.signal_orphans_in(&table, Signal::SIGTERM);
             }
             let exit = self.exit.clone();
             let cleanup = move || {
@@ -1842,10 +1969,14 @@ fn end_groups(groups: &[i32], marker: Option<&crate::process_tree::SessionMarker
     let mut orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
     let deadline = std::time::Instant::now() + GROUP_GRACE;
     let mut left = still_there(groups);
+    let mut polls = 0u32;
     while (orphan || !left.is_empty()) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
         left = still_there(&left);
-        if orphan {
+        polls += 1;
+        // Finding orphans reads the whole process table: less often than
+        // the (cheap) group checks.
+        if orphan && polls % 5 == 0 {
             orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
         }
     }
@@ -1864,12 +1995,22 @@ async fn drain_stderr(
     on_stderr: Option<OnStderr>,
     tail: Arc<std::sync::Mutex<VecDeque<String>>>,
 ) {
-    let mut lines = LossyLines::new(stderr);
+    let mut lines = LossyLines::new(stderr, Some(STDERR_LINE_BYTES), true);
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some(cb) = &on_stderr
             && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (cb.0)(&line))).is_err()
         {
             tracing::warn!("on_stderr callback panicked");
+        }
+        let mut line = line;
+        if line.len() > STDERR_TAIL_LINE_BYTES {
+            let mut end = STDERR_TAIL_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
+            line.shrink_to_fit();
         }
         let mut tail = lock(&tail);
         if tail.len() == STDERR_TAIL_LINES {
@@ -2031,20 +2172,64 @@ struct LossyLines<R> {
     inner: BufReader<R>,
     /// The line read so far; kept across a cancelled `next_line`.
     line: Vec<u8>,
+    /// Longest line kept, in bytes.
+    limit: Option<usize>,
+    /// What a longer line does: `true` keeps its start and discards the
+    /// rest, `false` fails the read.
+    truncate: bool,
+    /// The rest of an over-long line is being discarded.
+    skipping: bool,
 }
 
 impl<R: AsyncRead + Unpin> LossyLines<R> {
-    fn new(inner: R) -> Self {
-        Self { inner: BufReader::new(inner), line: vec![] }
+    fn new(inner: R, limit: Option<usize>, truncate: bool) -> Self {
+        Self { inner: BufReader::new(inner), line: vec![], limit, truncate, skipping: false }
     }
 
     /// The next line without its `\n` / `\r\n`; `None` at EOF. Cancel safe:
     /// bytes of a partly read line stay in `self.line`.
     async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        let n = self.inner.read_until(b'\n', &mut self.line).await?;
-        if n == 0 && self.line.is_empty() {
+        use tokio::io::AsyncReadExt;
+        let mut eof = false;
+        while !self.skipping {
+            // One byte past the limit tells a line of exactly `limit` bytes
+            // plus its newline from a longer one.
+            let room = self.limit.map_or(u64::MAX, |limit| (limit + 1).saturating_sub(self.line.len()) as u64);
+            let n = (&mut self.inner).take(room).read_until(b'\n', &mut self.line).await?;
+            if self.line.last() == Some(&b'\n') {
+                break;
+            }
+            if n == 0 && room > 0 {
+                eof = true;
+                break;
+            }
+            if self.limit.is_some_and(|limit| self.line.len() > limit) {
+                if !self.truncate {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line exceeds the size limit"));
+                }
+                self.line.pop();
+                self.skipping = true;
+            }
+        }
+        while self.skipping {
+            let buffered = self.inner.fill_buf().await?;
+            if buffered.is_empty() {
+                eof = true;
+                break;
+            }
+            let (used, found) = match buffered.iter().position(|&b| b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (buffered.len(), false),
+            };
+            self.inner.consume(used);
+            if found {
+                break;
+            }
+        }
+        if eof && self.line.is_empty() && !self.skipping {
             return Ok(None);
         }
+        self.skipping = false;
         let mut line = std::mem::take(&mut self.line);
         if line.last() == Some(&b'\n') {
             line.pop();
@@ -2073,10 +2258,11 @@ struct Reader {
     prompts: Arc<PromptsInFlight>,
     responder: Arc<Responder>,
     done: watch::Sender<bool>,
+    max_frame: Option<usize>,
 }
 
 async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
-    let Reader { record, mut exit, fanout, session_id, pending, prompts, responder, done } = reader;
+    let Reader { record, mut exit, fanout, session_id, pending, prompts, responder, done, max_frame } = reader;
     // Runs on EOF and on a panic alike, so streams and waiters never hang.
     let cleanup = ReaderCleanup {
         fanout: fanout.clone(),
@@ -2086,7 +2272,7 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
         done,
     };
     let mut record = record.map(BufWriter::new);
-    let mut lines = LossyLines::new(stdout);
+    let mut lines = LossyLines::new(stdout, max_frame, false);
     let mut exited = false;
     loop {
         // `next_line` is cancel safe: a partly read line stays buffered.
@@ -2107,7 +2293,16 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                 }
             }
         };
-        let Ok(Some(line)) = next else { break };
+        let line = match next {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    tracing::warn!(error = %e, "stopping the stdout reader");
+                }
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -2194,7 +2389,16 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                     }
                 }
                 let msg = Arc::new(other);
-                lock(&fanout).subs.retain(|tx| tx.send(msg.clone()).is_ok());
+                let mut subscribers = lock(&fanout);
+                subscribers.subs.retain(|tx| tx.send(msg.clone()).is_ok());
+                subscribers.observers.retain(|(tx, overflow)| match tx.try_send(msg.clone()) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        overflow.store(true, Ordering::Release);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                });
             }
         }
     }
@@ -2220,6 +2424,7 @@ impl Drop for ReaderCleanup {
             let mut f = lock(&self.fanout);
             f.ended = true;
             f.subs.clear();
+            f.observers.clear();
         }
         self.pending.clear();
         self.prompts.clear();
@@ -2229,6 +2434,9 @@ impl Drop for ReaderCleanup {
             task.abort();
             false
         });
+        // No CLI is left to call the runtime servers; free their tools and
+        // resources even while a `Session` handle is kept.
+        self.responder.dynamic_mcp_servers.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let _ = self.done.send(true);
     }
 }
@@ -2280,7 +2488,7 @@ fn parse_frame(line: &str) -> InboundMessage {
                 tracing::warn!(error = %e, "undecodable frame; passing it on as Other");
                 InboundMessage::Other(value)
             } else {
-                tracing::debug!(error = %e, line = %line, "non-JSON stdout line");
+                tracing::debug!(error = %e, "non-JSON stdout line");
                 InboundMessage::Unknown
             }
         }
@@ -2390,7 +2598,10 @@ impl Responder {
                         "error": { "code": -32601, "message": format!("Server '{}' not found", m.server_name) },
                     }),
                 };
-                ControlResponse::success(&req.request_id, serde_json::json!({ "mcp_response": reply }))
+                // Moved, not copied: a tool result can be large.
+                let mut body = serde_json::Map::with_capacity(1);
+                body.insert("mcp_response".into(), reply);
+                ControlResponse::success(&req.request_id, serde_json::Value::Object(body))
             }
             ControlRequestBody::Elicitation(e) => match &self.on_elicitation {
                 Some(handler) => match serde_json::to_value((handler.0)(e).await) {
@@ -2413,11 +2624,40 @@ impl Responder {
     }
 
     async fn write(&self, response: &ControlResponse) {
-        match serde_json::to_vec(response) {
-            Ok(bytes) => if let Some(tx) = self.stdin_tx.upgrade() {
-                let _ = tx.send(bytes).await;
-            } else { tracing::debug!("session closed; dropping control response") },
+        let Some(tx) = self.stdin_tx.upgrade() else {
+            tracing::debug!("session closed; dropping control response");
+            return;
+        };
+        match enqueue(&tx, &self.stdin_budget, response).await {
+            Ok(()) | Err(SessionError::Closed) => {}
             Err(e) => tracing::warn!(error = %e, "failed to serialize control response"),
         }
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::LossyLines;
+
+    #[tokio::test]
+    async fn long_lines_are_cut_or_refused() -> std::io::Result<()> {
+        let input = b"ok\n0123456789abcdef\nexact678\nlast";
+        let mut cut = LossyLines::new(&input[..], Some(8), true);
+        let mut lines = vec![];
+        while let Some(line) = cut.next_line().await? {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["ok", "01234567", "exact678", "last"]);
+
+        let mut strict = LossyLines::new(&input[..], Some(8), false);
+        assert_eq!(strict.next_line().await?.as_deref(), Some("ok"));
+        let refused = strict.next_line().await.err().map(|e| e.kind());
+        assert_eq!(refused, Some(std::io::ErrorKind::InvalidData));
+
+        let mut unlimited = LossyLines::new(&b"a\r\n\nb"[..], None, false);
+        for expected in [Some("a"), Some(""), Some("b"), None] {
+            assert_eq!(unlimited.next_line().await?.as_deref(), expected);
+        }
+        Ok(())
     }
 }

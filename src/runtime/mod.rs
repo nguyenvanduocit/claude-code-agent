@@ -145,6 +145,10 @@ impl Router {
 pub struct Job {
     /// User message.
     pub prompt: String,
+    /// Trusted role instructions, separate from user input and previous outputs.
+    /// Custom executors should append these to the system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
     /// Spending principal.
     pub owner: String,
     /// Higher priorities run first. Equal priorities run FIFO.
@@ -180,6 +184,7 @@ impl Job {
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
+            append_system_prompt: None,
             owner: "default".into(),
             priority: 0,
             cap: 1_000_000,
@@ -252,7 +257,11 @@ async fn execute(mut options: SessionOptions, job: Job) -> Result<Output> {
         path.with_file_name(format!("{stem}.{}.jsonl", job.id))
     });
     options.record = recording.clone();
-    let session = Session::spawn(options, Initialize::default()).await.map_err(|_| Error::Execution)?;
+    let init = Initialize { append_system_prompt: job.append_system_prompt, ..Default::default() };
+    let session = Session::spawn(options, init).await.map_err(|_| Error::Execution)?;
+    // A timeout or cancellation drops this future before the `close` below.
+    // Closing then must not wait for the turn's cancellation to be answered.
+    let mut closing = CloseOnDrop(Some(session.clone()));
     let agent = Agent::new(session.clone());
     let result = async {
         if let Some(policy) = job.context {
@@ -294,8 +303,21 @@ async fn execute(mut options: SessionOptions, job: Job) -> Result<Output> {
         Err(Error::Execution)
     }
     .await;
+    closing.0 = None;
     session.close().await;
     result
+}
+
+/// Closes the job's CLI from a task of its own when the executor is dropped.
+struct CloseOnDrop(Option<Session>);
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { session.close().await });
+        }
+    }
 }
 
 impl Runtime {

@@ -20,7 +20,9 @@ impl PartialEq for FileImage {
     }
 }
 type Files = BTreeMap<PathBuf, FileImage>;
-fn scan(root: &Path, dir: &Path, out: &mut Files) -> Result<()> {
+/// Visit every regular file under `root`, by relative path. Skips .git,
+/// target and node_modules; a symlink or special file is an error.
+fn walk(root: &Path, dir: &Path, visit: &mut dyn FnMut(PathBuf, &fs::DirEntry) -> Result<()>) -> Result<()> {
     for entry in fs::read_dir(root.join(dir))? {
         let entry = entry?;
         let name = entry.file_name();
@@ -30,17 +32,32 @@ fn scan(root: &Path, dir: &Path, out: &mut Files) -> Result<()> {
         let path = dir.join(name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            scan(root, &path, out)?;
+            walk(root, &path, visit)?;
         } else if kind.is_file() {
-            out.insert(
-                path,
-                FileImage { data: fs::read(entry.path())?.into(), permissions: entry.metadata()?.permissions() },
-            );
+            visit(path, &entry)?;
         } else {
             return Err(Error::Invalid);
         }
     }
     Ok(())
+}
+fn read_image(path: &Path, metadata: &fs::Metadata, like: Option<&FileImage>) -> Result<FileImage> {
+    let bytes = fs::read(path)?;
+    let data = match like {
+        Some(known) if *known.data == *bytes => known.data.clone(),
+        _ => bytes.into(),
+    };
+    Ok(FileImage { data, permissions: metadata.permissions() })
+}
+/// The file at `path` now; `None` when nothing is there. Anything but a
+/// regular file is an error, as in a snapshot.
+fn current_image(path: &Path, like: Option<&FileImage>) -> Result<Option<FileImage>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => read_image(path, &metadata, like).map(Some),
+        Ok(_) => Err(Error::Invalid),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 fn write_image(path: &Path, image: Option<&FileImage>) -> Result<()> {
     if let Some(file) = image {
@@ -68,32 +85,124 @@ impl Snapshot {
     }
     fn read(root: &Path) -> Result<Self> {
         let mut files = Files::new();
-        scan(root, Path::new(""), &mut files)?;
+        walk(root, Path::new(""), &mut |path, entry| {
+            files.insert(path, read_image(&entry.path(), &entry.metadata()?, None)?);
+            Ok(())
+        })?;
         Ok(Self(files))
     }
     /// Compare two snapshots. Also works across separate staging directories.
     pub fn diff(&self, after: &Self) -> Patch {
         let mut changes = BTreeMap::new();
-        for path in self.0.keys().chain(after.0.keys()) {
-            let before = self.0.get(path);
+        for (path, before) in &self.0 {
             let next = after.0.get(path);
-            if before != next {
-                changes.insert(path.clone(), (before.cloned(), next.cloned()));
+            if next != Some(before) {
+                changes.insert(path.clone(), (Some(before.clone()), next.cloned()));
+            }
+        }
+        for (path, next) in &after.0 {
+            if !self.0.contains_key(path) {
+                changes.insert(path.clone(), (None, Some(next.clone())));
             }
         }
         Patch(changes)
     }
-    async fn stage(&self, root: PathBuf) -> Result<tempfile::TempDir> {
-        let files = self.clone();
+}
+
+/// What a file held when a proposal started: enough to tell whether it
+/// changed, without keeping its bytes.
+#[derive(Clone, PartialEq)]
+struct Mark {
+    hash: u64,
+    len: u64,
+    permissions: fs::Permissions,
+}
+impl Mark {
+    fn of(bytes: &[u8], permissions: fs::Permissions) -> Self {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hasher.write(bytes);
+        Self { hash: hasher.finish(), len: bytes.len() as u64, permissions }
+    }
+}
+
+/// The tree a proposal is made against, as one mark per file. Proposals
+/// stage and compare through it, so memory holds one file at a time plus
+/// the files a job changed, whatever the size of the tree.
+struct Baseline(BTreeMap<PathBuf, Mark>);
+impl Baseline {
+    async fn capture(root: &Path) -> Result<Arc<Self>> {
+        let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
-            let dir = tempfile::tempdir()?;
-            if dir.path().canonicalize()?.starts_with(root) {
+            let mut marks = BTreeMap::new();
+            walk(&root, Path::new(""), &mut |path, entry| {
+                marks.insert(path, Mark::of(&fs::read(entry.path())?, entry.metadata()?.permissions()));
+                Ok(())
+            })?;
+            Ok(Arc::new(Self(marks)))
+        })
+        .await
+        .map_err(|_| Error::Io)?
+    }
+
+    /// The baseline file `path` from `root`; `Conflict` when it is no
+    /// longer what the baseline saw.
+    fn original(&self, root: &Path, path: &Path, mark: &Mark) -> Result<FileImage> {
+        match current_image(&root.join(path), None) {
+            Ok(Some(image)) if Mark::of(&image.data, image.permissions.clone()) == *mark => Ok(image),
+            Ok(_) | Err(Error::Invalid) => Err(Error::Conflict),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Copy the baseline tree from `root` into a new directory.
+    async fn stage(self: &Arc<Self>, root: PathBuf) -> Result<Staged> {
+        let base = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = Staged(Some(tempfile::tempdir()?));
+            if dir.path().canonicalize()?.starts_with(&root) {
                 return Err(Error::Invalid);
             }
-            for (path, file) in files.0 {
-                write_image(&dir.path().join(path), Some(&file))?;
+            for (path, mark) in &base.0 {
+                let image = base.original(&root, path, mark)?;
+                let target = dir.path().join(path);
+                fs::create_dir_all(target.parent().ok_or(Error::Invalid)?)?;
+                fs::write(&target, &image.data)?;
+                fs::set_permissions(&target, image.permissions)?;
             }
             Ok(dir)
+        })
+        .await
+        .map_err(|_| Error::Io)?
+    }
+
+    /// The changes `stage` holds against the baseline. Only changed files
+    /// are read from `root`, and only they stay in memory.
+    async fn diff(self: &Arc<Self>, root: PathBuf, stage: PathBuf) -> Result<Patch> {
+        let base = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut changes = BTreeMap::new();
+            let mut kept = std::collections::BTreeSet::new();
+            walk(&stage, Path::new(""), &mut |path, entry| {
+                let after = read_image(&entry.path(), &entry.metadata()?, None)?;
+                match base.0.get(&path) {
+                    Some(mark) => {
+                        if Mark::of(&after.data, after.permissions.clone()) != *mark {
+                            let before = base.original(&root, &path, mark)?;
+                            changes.insert(path.clone(), (Some(before), Some(after)));
+                        }
+                        kept.insert(path);
+                    }
+                    None => {
+                        changes.insert(path, (None, Some(after)));
+                    }
+                }
+                Ok(())
+            })?;
+            for (path, mark) in base.0.iter().filter(|(path, _)| !kept.contains(*path)) {
+                changes.insert(path.clone(), (Some(base.original(&root, path, mark)?), None));
+            }
+            Ok(Patch(changes))
         })
         .await
         .map_err(|_| Error::Io)?
@@ -145,10 +254,12 @@ impl Patch {
         let patch = self.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = COMMIT.lock().map_err(|_| Error::Conflict)?;
-            let current = Snapshot::read(&path)?;
+            // Only the files the patch touches are read, not the whole tree.
             for (file, (before, _)) in &patch.0 {
-                if current.0.get(file) != before.as_ref() {
-                    return Err(Error::Conflict);
+                match current_image(&path.join(file), before.as_ref()) {
+                    Ok(current) if current == *before => {}
+                    Ok(_) => return Err(Error::Conflict),
+                    Err(e) => return Err(e),
                 }
             }
             let mut written: Vec<(PathBuf, Option<&FileImage>)> = Vec::new();
@@ -167,6 +278,24 @@ impl Patch {
         })
         .await
         .map_err(|_| Error::Io)?
+    }
+}
+
+/// A staging directory, deleted on a blocking worker: removing a large tree
+/// must not hold up the async thread that drops it.
+struct Staged(Option<tempfile::TempDir>);
+impl Staged {
+    fn path(&self) -> &Path {
+        self.0.as_ref().map_or(Path::new(""), |dir| dir.path())
+    }
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(dir));
+        }
     }
 }
 
@@ -210,14 +339,14 @@ impl Runtime {
             return Err(Error::Invalid);
         }
         let root = tokio::fs::canonicalize(root).await?;
-        let base = Snapshot::capture(&root).await?;
+        let base = Baseline::capture(&root).await?;
         self.stage_candidate(&root, &base, job, checks).await
     }
 
     async fn stage_candidate(
         &self,
         root: &Path,
-        base: &Snapshot,
+        base: &Arc<Baseline>,
         mut job: Job,
         checks: &[Validation],
     ) -> Result<Proposal> {
@@ -227,7 +356,8 @@ impl Runtime {
         job.transient = true;
         let mut output = self.run(job).await?;
         output.session = None;
-        let candidate = Snapshot::capture(stage.path()).await?;
+        // Before the checks run: what they write is not part of the patch.
+        let patch = base.diff(root.clone(), stage.path().to_owned()).await?;
         for check in checks {
             let mut cmd = tokio::process::Command::new(&check.program);
             cmd.args(&check.args)
@@ -241,7 +371,7 @@ impl Runtime {
                 return Err(Error::Validation);
             }
         }
-        Ok(Proposal { output, patch: base.diff(&candidate), root })
+        Ok(Proposal { output, patch, root })
     }
     /// Run, validate and commit. To inspect edits first use [Self::propose].
     pub async fn transaction(&self, root: impl AsRef<Path>, job: Job, checks: &[Validation]) -> Result<Proposal> {
@@ -265,7 +395,7 @@ impl Runtime {
             return Err(Error::Invalid);
         }
         let root = tokio::fs::canonicalize(root).await?;
-        let base = Snapshot::capture(&root).await?;
+        let base = Baseline::capture(&root).await?;
         let mut winner = None;
         for _ in 0..n {
             let proposal = match self.stage_candidate(&root, &base, job.clone(), checks).await {

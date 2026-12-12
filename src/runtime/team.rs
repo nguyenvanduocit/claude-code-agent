@@ -38,6 +38,8 @@ impl<T> Mailbox<T> {
             return Err(Error::Conflict);
         }
         let (tx, rx) = mpsc::channel(capacity);
+        // Names whose consumer is gone are dropped, not kept forever.
+        self.senders.retain(|_, sender| !sender.is_closed());
         self.senders.insert(name.into(), tx);
         Ok(rx)
     }
@@ -82,7 +84,7 @@ pub struct Team {
     members: Vec<Member>,
 }
 impl Team {
-    /// Add a unique role. Instructions are included in the role's user message.
+    /// Add a unique role. Instructions are appended to the system prompt.
     pub fn add(&mut self, name: &str, instructions: &str, model: Option<String>) -> Result<()> {
         if name.is_empty() || self.members.iter().any(|m| m.name == name) {
             return Err(Error::Invalid);
@@ -96,10 +98,27 @@ impl Team {
         if self.members.is_empty() {
             return Err(Error::Invalid);
         }
-        let build = |member: &Member, context: &str| {
+        let role = |member: &Member| {
             let mut task = job.clone();
-            task.model = member.model.clone().or(task.model);
-            task.prompt = format!("Role: {}\n{}\nTask: {}\n{}", member.name, member.instructions, job.prompt, context);
+            if let Some(model) = &member.model {
+                task.model = Some(model.clone());
+            }
+            let system = task.append_system_prompt.get_or_insert_with(String::new);
+            if !system.is_empty() {
+                system.push('\n');
+            }
+            system.push_str("Role: ");
+            system.push_str(&member.name);
+            system.push('\n');
+            system.push_str(&member.instructions);
+            task
+        };
+        let build = |member: &Member, context: &str| {
+            let mut task = role(member);
+            if !context.is_empty() {
+                task.prompt.push('\n');
+                task.prompt.push_str(context);
+            }
             task
         };
         let mut answers = Vec::new();
@@ -113,7 +132,9 @@ impl Team {
             return Ok(answers);
         }
         if matches!(strategy, Strategy::Critic) {
-            let [author, critic] = self.members.as_slice() else { return Err(Error::Invalid) };
+            let [author, critic] = self.members.as_slice() else {
+                return Err(Error::Invalid);
+            };
             let draft = runtime.run(build(author, "Prepare a draft.")).await?;
             let review = runtime.run(build(critic, &format!("Review this draft:\n{}", draft.text))).await?;
             let revised = runtime
@@ -141,9 +162,8 @@ impl Team {
                     .zip(partitions)
                     .filter(|(_, part)| !part.is_empty())
                     .map(|(m, part)| {
-                        let mut task = build(m, "");
-                        task.prompt =
-                            format!("Role: {}\n{}\nInput partition:\n{}", m.name, m.instructions, part.join("\n"));
+                        let mut task = role(m);
+                        task.prompt = format!("Input partition:\n{}", part.join("\n"));
                         task
                     })
                     .collect()
@@ -263,20 +283,35 @@ impl Runtime {
         if n == 0 {
             return Err(Error::Invalid);
         }
-        let mut best = None;
-        let mut last = Error::Execution;
-        for (_, candidate) in self.batch(vec![job; n], false).await? {
-            match candidate {
-                Ok(out) => {
+        // At most `concurrency` candidates exist at a time, each scored as it
+        // finishes: `n` copies of the job and `n` outputs are never held.
+        let mut best: Option<(f64, usize, Output)> = None;
+        let mut last: Option<(usize, Error)> = None;
+        let mut pending = 0..n;
+        let mut workers = JoinSet::new();
+        loop {
+            while workers.len() < self.window.max(1) {
+                let Some(i) = pending.next() else { break };
+                let (rt, job) = (self.clone(), job.clone());
+                workers.spawn(async move { (i, rt.run(job).await) });
+            }
+            let Some(join) = workers.join_next().await else { break };
+            match join.map_err(|_| Error::Execution)? {
+                (i, Ok(out)) => {
                     let value = score(&out);
-                    if value.is_finite() && best.as_ref().is_none_or(|(v, _)| value > *v) {
-                        best = Some((value, out));
+                    let better = |(top, at, _): &(f64, usize, Output)| value > *top || (value == *top && i < *at);
+                    if value.is_finite() && best.as_ref().is_none_or(better) {
+                        best = Some((value, i, out));
                     }
                 }
-                Err(e) => last = e,
+                (i, Err(e)) => {
+                    if last.as_ref().is_none_or(|(at, _)| i > *at) {
+                        last = Some((i, e));
+                    }
+                }
             }
         }
-        best.map(|(_, o)| o).ok_or(last)
+        best.map(|(_, _, out)| out).ok_or(last.map_or(Error::Execution, |(_, e)| e))
     }
     /// Compare models on the same cases. Runs sequentially to avoid resource
     /// contention. The scorer should be deterministic and return a finite value.

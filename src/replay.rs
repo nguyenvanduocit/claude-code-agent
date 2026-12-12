@@ -30,43 +30,89 @@ pub struct Recording {
 impl Recording {
     /// Parse a JSONL recording.
     pub fn parse(jsonl: &str) -> Result<Self> {
-        let mut initialize_response = None;
-        let mut turns = vec![];
-        let mut current = vec![];
-        for (n, line) in jsonl.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let frame: Value = serde_json::from_str(line)
-                .map_err(|e| SessionError::InvalidRecording(format!("line {}: {e}", n + 1)))?;
-            match frame.get("type").and_then(Value::as_str) {
-                Some("control_response") => {
-                    if initialize_response.is_none() {
-                        initialize_response =
-                            Some(frame["response"].get("response").cloned().unwrap_or(Value::Null));
-                    }
-                }
-                Some("control_request") => {}
-                // A result with `origin` ends a turn the CLI started itself;
-                // it is replayed in front of the next prompted turn. Same
-                // rule as the live session: `origin: null` is no origin.
-                Some("result") if frame.get("origin").is_none_or(Value::is_null) => {
-                    current.push(line.to_string());
-                    turns.push(std::mem::take(&mut current));
-                }
-                _ => current.push(line.to_string()),
-            }
+        let mut builder = Builder::default();
+        for (n, line) in jsonl.lines().enumerate() {
+            builder.push(n + 1, line.to_string())?;
         }
-        // Frames after the last prompted result (a turn the CLI started
-        // itself, late system frames) play after that result.
-        if let Some(last) = turns.last_mut() {
-            last.append(&mut current);
-        }
-        let initialize_response = initialize_response
-            .ok_or_else(|| SessionError::InvalidRecording("no initialize response".into()))?;
-        Ok(Self { initialize_response, turns })
+        builder.finish()
     }
 
-    /// Read and parse a JSONL recording file.
+    /// Read and parse a JSONL recording file, line by line: the file is
+    /// never held as a whole beside the parsed recording.
     pub async fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::parse(&tokio::fs::read_to_string(path).await?)
+        let mut lines = BufReader::new(tokio::fs::File::open(path).await?).lines();
+        let mut builder = Builder::default();
+        let mut n = 0;
+        while let Some(line) = lines.next_line().await? {
+            n += 1;
+            builder.push(n, line)?;
+        }
+        builder.finish()
+    }
+}
+
+/// The fields of a frame that decide where it goes in a recording.
+#[derive(serde::Deserialize)]
+struct Head {
+    #[serde(default, rename = "type")]
+    kind: Value,
+    #[serde(default)]
+    origin: Value,
+}
+
+#[derive(Default)]
+struct Builder {
+    initialize_response: Option<Value>,
+    turns: Vec<Vec<String>>,
+    current: Vec<String>,
+}
+
+impl Builder {
+    fn push(&mut self, number: usize, line: String) -> Result<()> {
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        let invalid = |e: serde_json::Error| SessionError::InvalidRecording(format!("line {number}: {e}"));
+        // Only the two deciding fields are decoded; a frame is not built
+        // as a JSON tree just to be sorted.
+        let head = match serde_json::from_str::<Head>(&line) {
+            Ok(head) => head,
+            // Valid JSON that is not an object is kept like any other frame.
+            Err(_) => {
+                serde_json::from_str::<serde::de::IgnoredAny>(&line).map_err(invalid)?;
+                Head { kind: Value::Null, origin: Value::Null }
+            }
+        };
+        match head.kind.as_str() {
+            Some("control_response") => {
+                if self.initialize_response.is_none() {
+                    let frame: Value = serde_json::from_str(&line).map_err(invalid)?;
+                    self.initialize_response = Some(frame["response"].get("response").cloned().unwrap_or(Value::Null));
+                }
+            }
+            Some("control_request") => {}
+            // A result with `origin` ends a turn the CLI started itself;
+            // it is replayed in front of the next prompted turn. Same
+            // rule as the live session: `origin: null` is no origin.
+            Some("result") if head.origin.is_null() => {
+                self.current.push(line);
+                self.turns.push(std::mem::take(&mut self.current));
+            }
+            _ => self.current.push(line),
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Recording> {
+        // Frames after the last prompted result (a turn the CLI started
+        // itself, late system frames) play after that result.
+        if let Some(last) = self.turns.last_mut() {
+            last.append(&mut self.current);
+        }
+        let initialize_response = self
+            .initialize_response
+            .ok_or_else(|| SessionError::InvalidRecording("no initialize response".into()))?;
+        Ok(Recording { initialize_response, turns: self.turns })
     }
 }
 
@@ -145,7 +191,9 @@ async fn fake_cli(io: tokio::io::DuplexStream, recording: Recording) {
 fn for_prompt(frames: Vec<String>, uuid: &Value) -> Vec<String> {
     frames
         .into_iter()
-        .map(|line| match serde_json::from_str::<Value>(&line) {
+        // Only a prompt echo or a result is rewritten; the other frames
+        // (the bulk of a turn) pass through without being parsed here.
+        .map(|line| if !(line.contains("\"isReplay\"") || line.contains("\"result\"")) { line } else { match serde_json::from_str::<Value>(&line) {
             Ok(mut f) if f["type"] == "user" && f["isReplay"] == true => {
                 f["uuid"] = uuid.clone();
                 f.to_string()
@@ -155,6 +203,6 @@ fn for_prompt(frames: Vec<String>, uuid: &Value) -> Vec<String> {
                 f.to_string()
             }
             _ => line,
-        })
+        }})
         .collect()
 }

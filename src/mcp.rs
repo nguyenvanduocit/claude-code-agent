@@ -198,8 +198,9 @@ pub struct SdkMcpServer {
     /// Per-call timeout the CLI applies to this server's tools (≥ 1 s);
     /// `None` = the CLI's `MCP_TOOL_TIMEOUT` or its default.
     pub timeout: Option<Duration>,
-    tools: Vec<SdkTool>,
-    resources: std::collections::BTreeMap<String, (String, Arc<str>)>,
+    // Shared: the session clones a server for every message it handles.
+    tools: Arc<Vec<SdkTool>>,
+    resources: Arc<std::collections::BTreeMap<String, (String, Arc<str>)>>,
     /// Running `tools/call`s by JSON-RPC id; firing one cancels the call.
     /// One map per session (`for_session`): every CLI numbers its requests
     /// from 0, so ids from two sessions collide.
@@ -242,7 +243,7 @@ impl SdkMcpServer {
             name: name.into(),
             version: "1.0.0".into(),
             timeout: None,
-            tools: vec![],
+            tools: Arc::default(),
             resources: Default::default(),
             in_flight: Arc::new(InFlight::new()),
         }
@@ -251,7 +252,7 @@ impl SdkMcpServer {
     /// Add a tool.
     #[must_use]
     pub fn tool(mut self, tool: SdkTool) -> Self {
-        self.tools.push(tool);
+        Arc::make_mut(&mut self.tools).push(tool);
         self
     }
 
@@ -259,7 +260,7 @@ impl SdkMcpServer {
     /// Registering the same URI again replaces its contents.
     #[must_use]
     pub fn resource(mut self, uri: impl Into<String>, mime: impl Into<String>, text: impl Into<Arc<str>>) -> Self {
-        self.resources.insert(uri.into(), (mime.into(), text.into()));
+        Arc::make_mut(&mut self.resources).insert(uri.into(), (mime.into(), text.into()));
         self
     }
 

@@ -19,14 +19,17 @@ members = ["claude-code-agent-macros"]
 
 [features]
 default = []
-runtime = ["dep:tempfile", "dep:fs2"]
+proxy = ["tokio/io-std", "tokio/signal"]
+runtime = ["dep:tempfile", "dep:fs2", "serde/rc"]
 dashboard = ["runtime", "dep:axum", "tokio/net"]
+multi-account = ["dep:chrono"]
 macros  = ["dep:claude-code-agent-macros"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
 fs2 = { version = "0.4", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 tokio        = { version = "1", features = ["rt", "process", "io-util", "sync", "time", "fs", "macros"] }
 serde        = { version = "1", features = ["derive"] }
@@ -62,6 +65,23 @@ required-features = ["macros"]
 [[test]]
 name = "fake_cli"
 harness = false
+
+[[example]]
+name = "multi_account"
+required-features = ["multi-account"]
+
+[[example]]
+name = "account_provider"
+required-features = ["multi-account"]
+
+[[bin]]
+name = "claude-proxy"
+path = "src/bin/claude-proxy.rs"
+required-features = ["proxy"]
+
+[[example]]
+name = "proxy"
+required-features = ["proxy"]
 
 [[example]]
 name = "runtime_dashboard"

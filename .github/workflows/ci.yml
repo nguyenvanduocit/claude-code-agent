@@ -28,6 +28,7 @@ jobs:
       # Live-CLI tests are #[ignore]d; these run without credentials.
       # tests/fake_cli.rs drives a fake CLI: process cleanup, cancel and timeout paths.
       - run: cargo test --workspace
+      - run: cargo test --workspace --features multi-account
       - run: cargo test --workspace --features runtime
       - run: cargo test --workspace --all-features
       - run: cargo doc --workspace --no-deps --all-features

@@ -118,11 +118,15 @@ pub mod fs_events;
 pub mod hooks;
 pub mod lifecycle;
 pub mod mcp;
+#[cfg(feature = "multi-account")]
+pub mod multi_account;
 pub mod middleware;
 pub mod pool;
 #[cfg(unix)]
 mod process_tree;
 pub mod protocol;
+#[cfg(feature = "proxy")]
+pub mod proxy;
 pub mod replay;
 pub mod resources;
 #[cfg(feature = "runtime")]
@@ -140,6 +144,8 @@ pub use mcp::{SdkMcpServer, SdkTool, ToolContent, ToolContext, ToolResult};
 #[cfg(feature = "macros")]
 pub use claude_code_agent_macros::claude_tool;
 pub use pool::{Checkout, PoolConfig, PooledSession, SessionPool};
+#[cfg(feature = "proxy")]
+pub use proxy::Proxy;
 pub use protocol::{
     // Core messages
     Initialize, UserMessage, ContentBlock, PastedContent, Priority, ToolCall,
@@ -159,7 +165,7 @@ pub use protocol::{
     BackgroundTasksRequest,
 };
 pub use session::{
-    CanUseTool, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
+    BoundedEvents, CanUseTool, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
     SessionOptions, SettingsDelivery, SettingsSource, WeakSession,
 };
 

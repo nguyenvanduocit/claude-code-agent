@@ -88,6 +88,27 @@ async fn prompt_stream_holds_only_its_own_turn() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A stream kept after its `Done`, without being polled to `None`, holds
+/// neither the session nor the frames of later turns.
+#[tokio::test]
+async fn finished_stream_lets_go_of_the_session() {
+    let path = std::env::temp_dir().join(format!("claude-code-agent-finished-{}.jsonl", std::process::id()));
+    std::fs::write(&path, RECORDING).expect("write recording");
+    let session = replay(&path, SessionOptions::default()).await.expect("replay");
+    let weak = session.downgrade();
+    let agent = Agent::new(session);
+    let mut stream = agent.prompt("first").await.expect("send");
+    while let Some(ev) = stream.next().await {
+        if matches!(ev, AgentEvent::Done(_)) {
+            break;
+        }
+    }
+    drop(agent);
+    assert!(weak.upgrade().is_none(), "the finished stream still holds the session");
+    assert!(stream.next().await.is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn unchecked_action_errors_keep_the_cli_diagnostic() {
     use claude_code_agent::protocol::{ResultMessage, TurnErrorKind};

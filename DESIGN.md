@@ -296,8 +296,10 @@ refuses.
 
 ## Event fanout
 
-The reader task sends each frame to every subscriber through its own unbounded
-channel. No frame is dropped for a slow consumer: a lost echo or `result` would hang
+The reader gives each lossless subscriber an unbounded channel.
+Optional observers created with `subscribe_bounded(capacity)` have a separate
+bounded queue. The reader disconnects a full observer and marks it as lagged
+without blocking other subscribers. No frame is dropped for a slow consumer: a lost echo or `result` would hang
 the turn. The cost is memory: a subscriber that is never polled buffers every frame,
 so `subscribe()` and `Agent::watch()` streams are polled or dropped. A frame of a
 known type that fails to decode is delivered as `InboundMessage::Other` with its raw

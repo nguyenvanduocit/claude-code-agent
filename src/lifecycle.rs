@@ -1,6 +1,7 @@
 //! Observe a session, the OS processes beneath it, and task progress reported by Claude.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -125,38 +126,71 @@ impl TaskEvent {
 
 pub(crate) type Tree = BTreeMap<(u32, u64), ChildProcess>;
 
-pub(crate) fn descendants(system: &System, root: Pid) -> Option<Tree> {
-    system.process(root)?;
-    let mut by_parent = HashMap::<_, Vec<_>>::new();
-    for process in system.processes().values() {
-        if let Some(parent) = process.parent() {
-            by_parent.entry(parent).or_default().push(process);
-        }
+/// Every process of the machine at one instant, by pid.
+pub(crate) struct ProcessTable(HashMap<u32, ChildProcess>);
+
+/// How long a process table serves other samplers. Reading it costs the
+/// same for one session as for a hundred, so samplers that tick together
+/// share one read.
+const TABLE_TTL: Duration = Duration::from_millis(100);
+static TABLE: Mutex<Option<(Instant, Arc<ProcessTable>)>> = Mutex::new(None);
+
+/// The process table, at most `TABLE_TTL` old. Blocking. Concurrent callers
+/// wait for one read instead of each making their own.
+pub(crate) fn process_table() -> Arc<ProcessTable> {
+    let mut shared = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((read, table)) = shared.as_ref()
+        && read.elapsed() < TABLE_TTL
+    {
+        return table.clone();
     }
-    let mut frontier = vec![root];
-    let mut seen = HashSet::from([root]);
-    let mut result = Tree::new();
-    while let Some(parent) = frontier.pop() {
-        for process in by_parent.remove(&parent).unwrap_or_default() {
-            let id = process.pid();
-            if seen.insert(id) {
-                frontier.push(id);
-                let pid = id.as_u32();
-                let start_time = process.start_time();
-                result.insert(
-                    (pid, start_time),
-                    ChildProcess {
-                        pid,
-                        start_time,
-                        parent_pid: parent.as_u32(),
-                        status: process.status(),
-                        name: process.name().to_string_lossy().into_owned(),
-                    },
-                );
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let rows = system
+        .processes()
+        .values()
+        .map(|process| {
+            let pid = process.pid().as_u32();
+            let row = ChildProcess {
+                pid,
+                start_time: process.start_time(),
+                parent_pid: process.parent().map_or(0, Pid::as_u32),
+                status: process.status(),
+                name: process.name().to_string_lossy().into_owned(),
+            };
+            (pid, row)
+        })
+        .collect();
+    let table = Arc::new(ProcessTable(rows));
+    *shared = Some((Instant::now(), table.clone()));
+    table
+}
+
+impl ProcessTable {
+    pub(crate) fn get(&self, pid: u32) -> Option<&ChildProcess> {
+        self.0.get(&pid)
+    }
+
+    /// The descendants of `root`; `None` when `root` is not in the table.
+    pub(crate) fn descendants(&self, root: u32) -> Option<Tree> {
+        self.get(root)?;
+        let mut by_parent = HashMap::<u32, Vec<&ChildProcess>>::new();
+        for process in self.0.values().filter(|p| p.parent_pid != 0) {
+            by_parent.entry(process.parent_pid).or_default().push(process);
+        }
+        let mut frontier = vec![root];
+        let mut seen = HashSet::from([root]);
+        let mut result = Tree::new();
+        while let Some(parent) = frontier.pop() {
+            for process in by_parent.remove(&parent).unwrap_or_default() {
+                if seen.insert(process.pid) {
+                    frontier.push(process.pid);
+                    result.insert((process.pid, process.start_time), process.clone());
+                }
             }
         }
+        Some(result)
     }
-    Some(result)
 }
 
 impl Session {
@@ -204,11 +238,8 @@ impl Session {
                     }
                     _ = ticks.tick() => {}
                 }
-                let Ok(sample) = tokio::task::spawn_blocking(move || {
-                    let mut system = System::new();
-                    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
-                    descendants(&system, Pid::from_u32(pid))
-                }).await else { break };
+                let Ok(sample) = tokio::task::spawn_blocking(move || process_table().descendants(pid)).await
+                else { break };
                 if matches!(*state.borrow(), SessionState::Exited { .. }) { break; }
                 let Some(current) = sample else { continue };
                 for (key, entry) in &previous {

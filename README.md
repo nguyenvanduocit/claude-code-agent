@@ -54,6 +54,71 @@ async fn main() -> anyhow::Result<()> {
 
 `close()` waits for CLI shutdown and process cleanup. See [process supervision](#observing-sessions-and-their-processes).
 
+## Proxy mode
+
+Use `claude-proxy` as the Claude Code executable in a harness that launches
+a local CLI. It still needs the real Claude Code installation. The harness
+keeps its command line, working directory, environment and session protocol.
+The proxy sends diagnostics to stderr and returns the CLI exit code.
+
+```sh
+cargo build --features proxy --bin claude-proxy
+export CLAUDE_PROXY_BIN="$(command -v claude)"
+export CLAUDE_PROXY_PLUGIN="$PWD/examples/proxy_plugin.py"
+"$PWD/target/debug/claude-proxy" --version
+```
+
+Set the harness's executable path to the absolute path of
+`target/debug/claude-proxy` (`SessionOptions::binary` in this SDK). If the
+harness only runs `claude` from PATH, set `CLAUDE_PROXY_BIN` to the real
+executable **before** adding a directory with a `claude` symlink to the
+proxy. Without a plugin the launcher passes through directly.
+
+| Invocation | Plugin sees |
+|---|---|
+| Both formats set to `stream-json` | Both directions, including initialize, permissions, MCP and cancellation |
+| Only `--output-format stream-json` | CLI output only. Claude reads stdin directly |
+| Terminal, text, JSON, version and help | Direct passthrough |
+
+### External plugin
+
+`CLAUDE_PROXY_PLUGIN` names one trusted executable, launched without a shell.
+It can read prompts and tool results and change control decisions. The
+[Python example](examples/proxy_plugin.py) logs only frame types. The proxy
+starts one plugin per invocation on the first JSON frame. It writes one line
+like `{"direction":"to_claude","frame":{"type":"user", ...}}` to plugin stdin.
+The other direction is `to_harness`. Write and flush exactly one decision
+on stdout before waiting for more input. Send logs to stderr.
+
+| Decision | Effect |
+|---|---|
+| `{"action":"forward"}` | Forward the original bytes |
+| `{"action":"replace","frame":{...}}` | Send the supplied JSON instead |
+| `{"action":"drop"}` | Suppress the frame |
+| `{"action":"reply","frame":{...}}` | Answer the sender directly in duplex mode while input is open |
+
+Preserve request IDs when answering control requests. Dropping a required
+response or waiting for another frame inside the plugin can stall the session.
+An invalid decision or plugin failure stops the relay. Non-JSON lines pass
+through unchanged.
+
+### Rust hooks
+
+Build [examples/proxy.rs](examples/proxy.rs) with
+`cargo build --features proxy --example proxy` and point the harness at
+`target/debug/examples/proxy`. It appends an instruction at initialization
+and observes tool calls. Use `Proxy::intercept` for ordered async filters
+and `Proxy::hooks` for the same typed `HookRegistry` used by sessions.
+The proxy appends matchers to the harness's initialize request and handles
+its own callbacks privately. Typed hooks need a harness that sends initialize
+and keeps stdin open for replies. Use `Proxy::relay` to connect existing
+Tokio streams without launching another process.
+
+Use `intercept_ref(|_, frame| Box::pin(async move { ... }))` to borrow JSON
+across an await. An owned filter may need a copy when another filter follows
+or a previous filter edited the frame. The proxy serializes the final edit once,
+after installing local hooks. Unchanged frames keep their original bytes.
+
 ## Signing in
 
 Run `cargo run --example login` from a terminal or use the same options for sign-in and session startup.
@@ -91,6 +156,8 @@ Set these in `SessionOptions` before spawning:
 Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`.
 
 `session.set_system_prompt("Be concise").await?` retains the model selected at launch or by the latest acknowledged model change. Set `Initialize::system_prompt_snapshot` to `Some(false)` to apply changes on the next turn. Otherwise the CLI can retain its prompt snapshot until compaction. To change both values together, or recover after an interrupted model change, use `set_model_and_system_prompt`.
+
+For a common startup prompt, pass an `Initialize` with `system_prompt` or `append_system_prompt` to `SessionPool::with_initialize(config, init)` or `AccountManager::with_initialize(options, init)`. Each new child receives that configuration, including children created by `warm`.
 
 ## Delivering startup settings
 
@@ -251,7 +318,9 @@ async fn main() -> anyhow::Result<()> {
 - A single scheduler admits higher priorities first and equal priorities FIFO. A job's timeout includes `delay` and time in the queue. Use `pause(true)` to suspend dispatch. `run(job)` cancels on drop. A submitted task outlives its handle and supports explicit `cancel()`. Shutdown rejects new jobs, cancels queued work and drains running jobs.
 - One dollar is 1,000,000 micro-USD. The scheduler reserves `Job::cap` before dispatch against the total, owner and UTC-day limits. It passes the cap to Claude Code and settles the CLI's reported cost, rounded up. A missing cost or failed, interrupted or cancelled active attempt conservatively retains the reservation. An unstarted job costs nothing. Reported costs can exceed estimates. These controls do not replace provider billing limits.
 - `Router` picks a tier using the prompt length and budget headroom. Set `Job::complexity` to provide a hint or `Job::model` to pin a model. `run_checked` retries a rejected answer once with escalation. Use it for read-only tasks. Set `loop_limit` to stop consecutive identical tool calls. Detection occurs when the CLI reports the calls, so it cannot undo previous operations.
-- `Config::storage` enables an exclusively locked JSON snapshot. The parent directory must exist. The file contains plaintext prompts, outputs, paths and scoped memory. Keep it private and outside any edited tree. Each transition rewrites the complete retained history. This backend suits bounded local workloads. Reopening it recovers pending jobs and makes completed results available through `rt.task(id)`. Running jobs and pending temporary workspaces become `Interrupted`. Check external effects before resubmitting. Reapply policy configuration at startup.
+- `Config::storage` enables a locked JSON snapshot with a sibling `.journal` file. The parent directory must exist. Keep both files private and outside edited trees. They contain plaintext prompts, outputs, paths and scoped memory. Each transition appends and syncs one journal entry. Startup, clean shutdown and pruning checkpoint the retained state and clear the journal. Older snapshots load automatically. Shut down before copying the snapshot or using an older SDK. After a crash keep the snapshot and journal together. Reopening it recovers pending jobs and makes completed results available through `rt.task(id)`. Running jobs and pending temporary workspaces become `Interrupted`. Check external effects before resubmitting. Reapply policy configuration at startup.
+- `Config::retain` bounds the history: by default the newest 1024 completed records are kept, each with its prompt and output, and older ones are pruned in batches. Set it to `None` to retain all history, or call `rt.prune_completed(100).await?` to prune on your own schedule. Pruning removes old IDs from lookup and preserves active work, handles already issued, metrics and budget charges. It does not delete separate CLI recordings.
+- Team role definitions belong in trusted configuration. The CLI executor appends `Job::append_system_prompt` to the system prompt. Custom executors should do the same. User input and prior answers remain in `Job::prompt`.
 - Use `remember(scope, key, value)` and `recall(scope)` for explicit project memory. The host chooses which entries to put in prompts. `Runtime::with_executor` accepts an async function for a custom backend. Honor the routed model, working directory and cap, and report per-attempt cost. `Runtime::start` runs a fresh CLI per job.
 
 ### Sessions, teams and evaluation
@@ -300,6 +369,61 @@ Staging copies regular files into a temporary directory and skips `.git`, `targe
 
 `subscribe()` broadcasts task events. Use `metrics()` and `history()` to refresh after lag. With the dashboard feature, keep the handle returned by `rt.dashboard("127.0.0.1:0".parse()?).await?` alive. The page polls `/metrics` every two seconds. Local processes can see task IDs, phases, aggregate usage and charges. There are no prompts, outputs or task controls in the HTTP response.
 
+## Multi-account management
+
+Enable the optional `multi-account` feature. Use one manager per group of accounts authorized to share a workspace, CLI settings and conversation history. Generate each OAuth token with [Claude Code's `claude setup-token`](https://code.claude.com/docs/en/authentication) and supply it through your secret store. Keep account IDs non-sensitive. The manager passes the chosen token as `CLAUDE_CODE_OAUTH_TOKEN` and inherits only basic OS paths plus explicit `SessionOptions::env` settings. Avoid conflicting authentication settings, shared recordings and untrusted CLI binaries.
+
+```rust,no_run
+use claude_code_agent::{SessionOptions, multi_account::{AccountConfig, AccountManager, Limits}};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let manager = AccountManager::new(SessionOptions::default());
+    manager.add(AccountConfig::new("a", "Primary", std::env::var("CLAUDE_ACCOUNT_A")?))?;
+    manager.add(AccountConfig::new("b", "Backup", std::env::var("CLAUDE_ACCOUNT_B")?))?;
+    manager.set_limits("a", Limits { concurrency: 2, queue: 16 })?;
+
+    let mut chat = manager.conversation(Some("a"));
+    let reply = chat.prompt("What is the capital of France?").await;
+    manager.shutdown().await;
+    println!("{}", reply?.result.unwrap_or_default());
+    Ok(())
+}
+```
+
+Use `manager.prompt(text)` for independent requests. Keep a `Conversation` for follow-ups. It holds a live CLI until dropped, expired or shut down. `chat.switch_to("b").await?` changes accounts explicitly. The SDK writes an `update_environment_variables` frame to stdin and waits for a matching successful `control_response` before sending another prompt. This requires CLI support. If the acknowledgement fails, start a new conversation.
+
+Set `AccountConfig::max_live_sessions` before registration to cap each pool's children, including probes and idle conversations. The default is the larger of four and the initial concurrency. A switch keeps the original pool slot until the conversation ends. `set_limits` adjusts active attempts and FIFO capacity independently. A full pool returns `Error::SessionLimit`. Drop unused conversations to release their slots before removing the account. Set `AccountConfig::idle_timeout` to expire parked conversations automatically. Expiry is off by default. An expired handle returns `Error::Interrupted` so the caller can explicitly start a new conversation.
+
+### Loading accounts on demand
+
+You can start with zero accounts. Install an async function with `set_account_provider`. It runs when the registry has no eligible account, including after a rate limit. The host receives the conversation ID, previous account ID, IDs already tried and the reason (`Unavailable`, `RateLimited` or `AuthenticationFailed`). Return a new account with a unique ID, `Ok(None)` when exhausted, or `Err(Error::Provider)` on a secret store failure. Successful registrations stay in memory until removed or the manager is dropped. Concurrent lookups recheck the registry after waiting. A prompt can request one initial account and one additional account for recovery. The callback can be cancelled and should enforce its own I/O timeout.
+
+```rust,ignore
+manager.set_account_provider(move |request| {
+    let vault = vault.clone();
+    async move {
+        let seat = vault.next_account(request).await.map_err(|_| Error::Provider)?;
+        Ok(seat.map(|s| AccountConfig::new(s.id, s.name, s.token)))
+    }
+})?;
+```
+
+With `CLAUDE_ACCOUNT_A` and `CLAUDE_ACCOUNT_B` set in the host, run either [pre-registered accounts](examples/multi_account.rs) or the [lazy provider](examples/account_provider.rs).
+
+```sh
+cargo run --features multi-account --example multi_account
+cargo run --features multi-account --example account_provider
+```
+
+### Routing and monitoring
+
+- Requests prefer their current account. New conversations consider availability, load, health and reported utilization. Each account has a bounded FIFO queue. Change `set_limits`, `enable` or `disable` at runtime. Disable before removing a busy account and let active work finish.
+- On a rejected rate limit the account cools down until the server reset or retry deadline (60 seconds if missing). An explicit authentication rejection disables the account. Only a quota or authentication rejection before any reply or tool activity is retried. A retry sends the original text as a **new user turn** on a different account in the same CLI. History may include the prompt twice. Each ID is attempted at most once. With no replacement the caller receives `Error::Limited` or `Error::Authentication`, depending on the rejection.
+- `list()` reports per-account attempts, tokens, health, cooldown and quota windows. A missing reading means unknown. `check(id).await` asks the CLI for experimental `get_usage` data without a model prompt. Run `monitor(interval)` to probe idle accounts sequentially until shutdown. Some accounts report no windows. Incoming rate-limit events also update readings. `subscribe()` delivers bounded Tokio broadcast events. Refresh the snapshot after lag. Enable the `claude_code_agent::multi_account` tracing target to observe transitions.
+- Dropping a waiting request frees its queue position. Cancelling a turn or switch in flight discards the potentially ambiguous session. `shutdown().await` stops admission, wakes waiters, drains active work and closes retained CLIs. Use an application timeout for hung turns.
+- Offline tests use a fake CLI. The ignored `live_switch` test uses `ACCOUNT_TEST_A` and `ACCOUNT_TEST_B`. Set `CHECK_ONLY=1` to test usage and the switch acknowledgement without sending model prompts.
+
 ## Observing sessions and their processes
 
 Prefer `session.close().await` to wait for cleanup. Dropping the last handle also starts shutdown. Windows uses a job object. Unix signals tool process groups and checks newly orphaned processes for the session’s unique inherited marker. On macOS set `SessionOptions::track_shell_children` to `true` to track system commands such as `nohup /bin/sleep` even when macOS hides their environment. This option reserves [CLAUDE_CODE_SHELL_PREFIX](https://code.claude.com/docs/en/env-vars) and descriptor 9 for the session. Processes that discard all ownership markers can escape cleanup. For strict containment, run the CLI in a supervisor or container that owns the entire process tree.
@@ -307,6 +431,8 @@ Prefer `session.close().await` to wait for cleanup. Dropping the last handle als
 `session.watch_state()` returns a Tokio watch receiver with `Running`, `Closing`, or `Exited { code }`. It retains the latest state for late subscribers. `session.watch_tasks()` streams Claude's task starts, progress, updates and terminal notifications, including between turns. Use `(session_id, task_id, run_id)` to distinguish executions of a resumed task. A start frame can supply `parent_task_id` for nested work. Pass the Claude task ID to `stop_task()` or `task_output()`.
 
 `session.watch_children(interval)` reports when an OS descendant first appears, changes scheduling state, or disappears from the sampled tree. Short-lived and reparented children may escape observation. Claude can run multiple subagents inside one PID.
+
+For observers that may fall behind, use `let mut frames = session.subscribe_bounded(256)`. When the buffer fills, the next frame disconnects that observer. Drain with `frames.recv().await` and check `frames.lagged()` after EOF. The limit counts frames, so large payloads can still use substantial memory. `session.subscribe()` and `Agent::watch()` retain every frame until consumed or dropped.
 
 For a current resource snapshot, call `monitor.sample().await?`. For periodic updates:
 
@@ -425,6 +551,8 @@ let mut stream = Agent::new(session.session.clone()).prompt("task one").await?;
 let fast = pool.acquire_with(Checkout { model: Some("haiku".into()), ..Default::default() }).await?;
 ```
 
+Every idle session is a live `claude` process. Set `PoolConfig::idle_timeout` to close a session that has waited that long for its next checkout; by default idle sessions stay until the pool is dropped.
+
 A session with a custom prompt or runtime MCP changes is retired before the next checkout. Dropping a reusable pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
 
 ## Testing without the CLI
@@ -442,7 +570,7 @@ let session = claude_code_agent::replay::replay("hi.jsonl", SessionOptions::defa
 - **Compacting:** `claude_code_agent::compaction::compact(&agent, Some("keep file paths"))` shrinks the conversation to save context.
 - **Images and documents:** send them as prompt content with `UserMessage::blocks`.
 - **Tracing:** spans `claude.turn`, `claude.hook` and `claude.tool` work with any `tracing` subscriber.
-- **CLI output:** `on_stderr` receives every line the CLI writes to stderr.
+- **CLI output:** `on_stderr` receives every line the CLI writes to stderr, up to its first 64 KiB.
 - **Code Mode.** `session.code_mode_active()` reports whether the latest turn advertises `REPL` or `Eval`. It returns `None` until a system init frame arrives. The SDK uses native tools when available and leaves CLI feature selection intact.
 
 Runnable programs are in `examples/`. Run `cargo test --test integration_test native_session_controls -- --ignored` to exercise an installed CLI against a local model fixture without an account.
@@ -450,6 +578,8 @@ Runnable programs are in `examples/`. Run `cargo test --test integration_test na
 ## Migration from 0.12.0
 
 Remove the `code_mode` option and any binary patch or version error handling. Use `session.code_mode_active()` for detection and handle unsupported controls where they are called. Replace `set_system_prompt(model, prompt)` with `set_system_prompt(prompt)`.
+
+`SessionOptions`, `PoolConfig` and `runtime::Config` gained fields (`max_frame_bytes`, `idle_timeout`, `retain`): build them with `..Default::default()`. The runtime now keeps the newest 1024 completed records by default, so `rt.task(id)` returns `Missing` for older ones; set `Config::retain` to `None` to keep all. A stdout line over 256 MiB ends the session; raise or remove `SessionOptions::max_frame_bytes` if your frames are larger. A runtime journal written by 0.13.0 cannot be read by 0.12.0.
 
 ## Development
 

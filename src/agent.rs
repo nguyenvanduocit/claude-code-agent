@@ -264,8 +264,51 @@ impl Agent {
     /// still queued, it is withdrawn; running, its turn is interrupted.
     /// Drain the stream to let the turn finish.
     pub async fn prompt_message(&self, message: UserMessage) -> Result<AgentStream, AgentError> {
+        self.stream_prompt(message, to_events).await
+    }
+
+    // Keep the typed CLI error separate from real assistant output. Public
+    // Agent streams continue to include the human-readable refusal text.
+    #[cfg(feature = "multi-account")]
+    pub(crate) async fn managed_prompt(&self, text: &str) -> Result<AgentStream, AgentError> {
+        let mut active = false;
+        self.stream_prompt(UserMessage::text(text), move |msg, _| {
+            if let InboundMessage::Assistant(a) = msg
+                && a.parent_tool_use_id.is_none()
+                && let Some(kind @ ("rate_limit" | "authentication_failed")) = a.error.as_ref().and_then(|v| v.as_str())
+                && a.message.content.iter().all(|b| matches!(b, AssistantBlock::Text { .. }))
+            {
+                return vec![AgentEvent::Other { kind: "account_refusal".into(), data: kind.into() }];
+            }
+            // Track activity before UI deduplication. A complete assistant
+            // block may arrive without a matching delta (even in partial mode).
+            match msg {
+                InboundMessage::Assistant(a) if !a.message.content.is_empty() => {}
+                InboundMessage::StreamEvent(s) if matches!(
+                    s.event["type"].as_str(), Some("content_block_start" | "content_block_delta")
+                ) || s.event.get("delta").is_some() => {}
+                InboundMessage::User(u) if u.message.as_ref().and_then(|m| m.content.as_array())
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")) => {}
+                InboundMessage::Result(_) => return to_events(msg, false),
+                InboundMessage::Other(v) if v["type"] == "rate_limit_event" => return to_events(msg, false),
+                _ => return vec![],
+            }
+            // The retry decision needs only the first activity marker.
+            if active {
+                return vec![];
+            }
+            active = true;
+            vec![AgentEvent::Other { kind: "account_activity".into(), data: serde_json::Value::Null }]
+        }).await
+    }
+
+    async fn stream_prompt(
+        &self,
+        message: UserMessage,
+        mut convert: impl FnMut(&InboundMessage, bool) -> Vec<AgentEvent> + Send + 'static,
+    ) -> Result<AgentStream, AgentError> {
         // Subscribe before sending so no frame of this turn is missed.
-        let mut rx = self.session.subscribe();
+        let rx = self.session.subscribe();
         let uuid = message.uuid.clone();
         self.session.send_prompt(&message).await?;
         // With partial messages on, text already streamed as deltas; the
@@ -285,7 +328,8 @@ impl Agent {
         // Created outside the generator: a stream dropped before its first
         // poll still cancels. It also keeps the session alive until the turn
         // ends, even when the Agent and every other handle are dropped first.
-        let mut guard = CancelOnDrop { session: self.session.clone(), uuid: uuid.clone(), armed: true };
+        let mut guard = Some(CancelOnDrop { session: self.session.clone(), uuid: uuid.clone(), armed: true });
+        let mut rx = Some(rx);
         let stream = async_stream::stream! {
             // Turns run one after another and each ends with a `result`. Our
             // prompt's echo falls inside our turn: first for a normal prompt,
@@ -294,11 +338,19 @@ impl Agent {
             // turn they are. A `result` before our echo closes someone else's
             // turn (a queued prompt, or one the CLI started itself) unless it
             // names our prompt (a prompt refused up front is never echoed).
+            //
+            // Every terminal path releases the subscription and the session
+            // before its last `yield`: a caller may keep a finished stream
+            // without polling it to `None`, and it must not then hold the
+            // session alive or buffer the frames of later turns.
             let mut started = false;
+            // Another prompt's echo was seen since the last `result`: the
+            // running turn is not ours, so its frames need not be held.
+            let mut foreign = false;
             let mut held: Vec<Arc<InboundMessage>> = vec![];
-            loop {
-                let Some(msg) = rx.recv().await else {
-                    guard.disarm();
+            while let Some(receiver) = rx.as_mut() {
+                let Some(msg) = receiver.recv().await else {
+                    release(&mut rx, &mut guard);
                     yield AgentEvent::Error(TurnError::session_closed());
                     break;
                 };
@@ -307,7 +359,8 @@ impl Agent {
                 if let InboundMessage::Other(frame) = msg.as_ref()
                     && is_cancelled(frame, &uuid)
                 {
-                    guard.disarm();
+                    drop(msg);
+                    release(&mut rx, &mut guard);
                     yield AgentEvent::Error(TurnError::cancelled());
                     break;
                 }
@@ -317,7 +370,7 @@ impl Agent {
                         InboundMessage::User(u) if u.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid)) => {
                             started = true;
                             for m in held.drain(..) {
-                                for ev in to_events(&m, partial) {
+                                for ev in convert(&m, partial) {
                                     yield ev;
                                 }
                             }
@@ -327,17 +380,30 @@ impl Agent {
                         InboundMessage::Result(r) if r.answers(&uuid) => {
                             started = true;
                             for m in held.drain(..) {
-                                for ev in to_events(&m, partial) {
+                                for ev in convert(&m, partial) {
                                     yield ev;
                                 }
                             }
                         }
                         InboundMessage::Result(_) => {
                             held.clear();
+                            foreign = false;
+                            continue;
+                        }
+                        // The echo of a prompt that is not ours: this turn
+                        // belongs to it. A merged turn echoes its prompts
+                        // back to back, so ours still starts the stream.
+                        InboundMessage::User(u)
+                            if u.is_replay == Some(true) && u.parent_tool_use_id.is_none() && u.uuid.is_some() =>
+                        {
+                            held.clear();
+                            foreign = true;
                             continue;
                         }
                         _ => {
-                            held.push(msg);
+                            if !foreign {
+                                held.push(msg);
+                            }
                             continue;
                         }
                     }
@@ -347,16 +413,21 @@ impl Agent {
                 }
 
                 if let InboundMessage::Result(r) = msg.as_ref() {
-                    guard.disarm();
-                    let t = TurnResult::from(r);
-                    if let Some(v) = t.total_cost_usd { span.record("cost_usd", v); }
-                    if let Some(v) = t.input_tokens { span.record("input_tokens", v); }
-                    if let Some(v) = t.output_tokens { span.record("output_tokens", v); }
-                    if let Some(v) = t.ttft_ms { span.record("ttft_ms", v); }
+                    if let Some(v) = r.total_cost_usd { span.record("cost_usd", v); }
+                    if let Some(usage) = &r.usage {
+                        span.record("input_tokens", usage.input_tokens);
+                        span.record("output_tokens", usage.output_tokens);
+                    }
+                    if let Some(v) = r.ttft_ms { span.record("ttft_ms", v); }
                     if !r.is_success() { span.record("error", r.subtype.as_str()); }
                 }
                 let done = matches!(msg.as_ref(), InboundMessage::Result(_));
-                for ev in to_events(&msg, partial) {
+                let events = convert(&msg, partial);
+                drop(msg);
+                if done {
+                    release(&mut rx, &mut guard);
+                }
+                for ev in events {
                     yield ev;
                 }
                 if done {
@@ -386,6 +457,20 @@ impl Agent {
     }
 }
 
+/// End a turn's stream: unsubscribe, and let go of the session without
+/// cancelling the prompt.
+fn release(rx: &mut Option<crate::session::EventRx>, guard: &mut Option<CancelOnDrop>) {
+    *rx = None;
+    if let Some(mut guard) = guard.take() {
+        guard.disarm();
+    }
+}
+
+/// How long cancelling a dropped turn may keep its session alive. A CLI
+/// that does not answer by then is hung; letting go of the session ends it
+/// once no other handle is left.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Cancels the prompt `uuid` unless disarmed (its turn ended).
 struct CancelOnDrop {
     session: Session,
@@ -411,8 +496,8 @@ impl Drop for CancelOnDrop {
         let session = self.session.clone();
         let uuid = std::mem::take(&mut self.uuid);
         rt.spawn(async move {
-            if let Err(e) = session.cancel_prompt(&uuid).await {
-                tracing::debug!(error = %e, "cancelling a dropped turn failed");
+            if !matches!(tokio::time::timeout(CANCEL_GRACE, session.cancel_prompt(&uuid)).await, Ok(Ok(()))) {
+                tracing::debug!("cancelling a dropped turn failed");
             }
         });
     }
@@ -520,14 +605,14 @@ fn to_events(msg: &InboundMessage, partial: bool) -> Vec<AgentEvent> {
 /// `tool_use_result` is the structured output of its (single) tool result.
 fn tool_results(u: &InboundUserMessage) -> Vec<AgentEvent> {
     let results = u.tool_results();
-    let structured = if results.len() == 1 { u.tool_use_result.clone() } else { None };
+    let mut structured = if results.len() == 1 { u.tool_use_result.clone() } else { None };
     results
         .into_iter()
         .map(|r| AgentEvent::ToolResult {
             tool_use_id: r.tool_use_id,
             content: r.content,
             is_error: r.is_error,
-            structured: structured.clone(),
+            structured: structured.take(),
         })
         .collect()
 }

@@ -34,9 +34,7 @@ impl Runtime {
             get(move || {
                 let rt = runtime.clone();
                 async move {
-                    let mut recent = rt.history().await.unwrap_or_default();
-                    recent.reverse();
-                    recent.truncate(25);
+                    let recent = rt.recent(25).await.unwrap_or_default();
                     Json(serde_json::json!({"metrics":rt.metrics(),"recent":recent}))
                 }
             }),

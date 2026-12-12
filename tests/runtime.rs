@@ -185,7 +185,7 @@ async fn teams_best_of_mail_and_eval() {
         let answers = team.run(&rt, Job::new("test"), strategy).await.unwrap();
         assert!(!answers.is_empty());
         if matches!(strategy, Strategy::Sequential | Strategy::Supervisor | Strategy::Debate) {
-            assert!(answers[1].1.text.contains("draft"));
+            assert!(answers[1].1.text.contains("test\n"));
         }
     }
     let cases = [Case { job: Job::new("42"), expected: "42".into() }];
@@ -304,6 +304,10 @@ async fn staged_selection_and_disjoint_merge() {
 #[tokio::test]
 async fn team_review_map_reduce_and_pairwise_selection() {
     let rt = Runtime::with_executor(Config::default(), |mut j| {
+        let system = j.append_system_prompt.as_deref().unwrap();
+        assert!(system.starts_with("Role: "));
+        assert!(!system.contains("example") && !system.contains("Draft from"));
+        assert!(!j.prompt.contains("Role: ") && !j.prompt.contains("reviewer"));
         if j.prompt.contains("Reply only 1 or 2") {
             j.prompt = "2".into();
         }
@@ -323,5 +327,106 @@ async fn team_review_map_reduce_and_pairwise_selection() {
     assert_eq!(outputs.len(), 3);
     assert!(!outputs[0].1.text.contains("blue"));
     assert!(outputs[2].1.text.contains("Draft from b"));
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn journal_recovers_unsnapshotted_changes_and_ignores_incomplete_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let recovered = dir.path().join("recovered.json");
+    let rt = Runtime::with_executor(Config { storage: Some(path.clone()), ..Default::default() }, echo).await.unwrap();
+    let base = std::fs::read(&path).unwrap();
+    let done = rt.submit(Job::new("completed")).await.unwrap();
+    done.join().await.unwrap();
+    rt.remember("project", "lang", "rust").await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), base);
+    let mut changes = std::fs::read(dir.path().join("state.json.journal")).unwrap();
+    assert!(!changes.is_empty());
+    rt.shutdown().await.unwrap();
+
+    std::fs::write(&recovered, base).unwrap();
+    let journal = dir.path().join("recovered.json.journal");
+    changes.extend_from_slice(b"[5,{\"Task\"");
+    std::fs::write(&journal, &changes).unwrap();
+    let config = Config { storage: Some(recovered), ..Default::default() };
+    for _ in 0..2 {
+        let rt = Runtime::with_executor(config.clone(), |_| std::future::pending()).await.unwrap();
+        assert_eq!(rt.task(done.id()).await.unwrap().join().await.unwrap().text, "completed");
+        assert_eq!(rt.recall("project").await.unwrap()["lang"], "rust");
+        assert_eq!(rt.metrics().spent, 25);
+        rt.shutdown().await.unwrap();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        // A crash after checkpoint replacement could leave the old journal intact.
+        std::fs::write(&journal, &changes).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pruning_preserves_active_tasks_handles_and_accounting_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { storage: Some(dir.path().join("state")), concurrency: 1, ..Default::default() };
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let rt = Runtime::with_executor(config.clone(), move |j| {
+        let gate = gate.clone();
+        async move {
+            if j.prompt == "active" {
+                gate.notified().await;
+            }
+            echo(j).await
+        }
+    })
+    .await
+    .unwrap();
+    let old = rt.submit(Job::new("old")).await.unwrap();
+    old.join().await.unwrap();
+    let active = rt.submit(Job::new("active")).await.unwrap();
+    let pending = rt.submit(Job::new("queued")).await.unwrap();
+    assert_eq!(rt.prune_completed(0).await.unwrap(), 1);
+    assert_eq!(old.join().await.unwrap().text, "old");
+    assert!(matches!(rt.task(old.id()).await, Err(Error::Missing)));
+    release.notify_one();
+    assert_eq!(active.join().await.unwrap().text, "active");
+    assert_eq!(pending.join().await.unwrap().text, "queued");
+    assert_eq!(rt.prune_completed(1).await.unwrap(), 1);
+    rt.shutdown().await.unwrap();
+    let rt = Runtime::with_executor(config, echo).await.unwrap();
+    assert_eq!(rt.history().await.unwrap().len(), 1);
+    assert_eq!((rt.metrics().succeeded, rt.metrics().spent, rt.metrics().tokens), (3, 75, 21));
+    for budget in [
+        Budget { total: Some(90), ..Default::default() },
+        Budget { daily: Some(90), ..Default::default() },
+        Budget { owners: [("default".into(), 90)].into(), ..Default::default() },
+    ] {
+        rt.set_budget(budget).await.unwrap();
+        let mut job = Job::new("too much");
+        job.cap = 25;
+        assert_eq!(rt.run(job).await, Err(Error::Budget));
+    }
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_is_bounded_and_transitions_journal_the_job_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let config = Config { storage: Some(path.clone()), retain: Some(2), ..Default::default() };
+    let rt = Runtime::with_executor(config, echo).await.unwrap();
+    // Queued, running and succeeded are three commits; the prompt is in one.
+    let big = rt.submit(Job::new("x".repeat(100_000))).await.unwrap();
+    big.join().await.unwrap();
+    let journal = std::fs::metadata(dir.path().join("state.journal")).unwrap().len();
+    assert!((100_000..250_000).contains(&journal), "journal holds {journal} bytes");
+    for i in 0..40 {
+        rt.run(Job::new(format!("job {i}"))).await.unwrap();
+    }
+    let kept = rt.history().await.unwrap().len();
+    assert!(kept <= 2 + 16 + 1, "{kept} records kept");
+    assert_eq!(rt.recent(1).await.unwrap().len(), 1);
+    assert_eq!(rt.metrics().succeeded, 41);
+    // A handle outlives its pruned record.
+    assert_eq!(big.join().await.unwrap().text.len(), 100_000);
+    assert!(matches!(rt.task(big.id()).await, Err(Error::Missing)));
     rt.shutdown().await.unwrap();
 }

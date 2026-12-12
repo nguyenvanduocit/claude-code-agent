@@ -891,6 +891,10 @@ impl SystemMessage {
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct AssistantMessage {
+    /// CLI-generated API error category, if this is a synthetic refusal.
+    #[cfg(feature = "multi-account")]
+    #[serde(default)]
+    pub(crate) error: Option<serde_json::Value>,
     /// The model message.
     pub message: AssistantMessageBody,
     /// UUID of this frame, if supplied by the CLI.

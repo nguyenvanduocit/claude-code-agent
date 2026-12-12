@@ -7,7 +7,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::watch;
 
 use crate::Session;
-use crate::lifecycle::{ChildProcess, SessionState, descendants};
+use crate::lifecycle::{ChildProcess, SessionState, process_table};
 
 /// Select the counters collected by a monitor. Default enables CPU, memory and disk I/O.
 #[derive(Debug, Clone, Copy)]
@@ -114,24 +114,15 @@ impl Session {
 }
 
 fn snapshot(pid: u32, opts: ResourceOptions) -> Option<ResourceSnapshot> {
-    let root = Pid::from_u32(pid);
-    let mut system = System::new();
-    let minimal = ProcessRefreshKind::nothing().without_tasks();
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, minimal);
-    let mut tree = descendants(&system, root)?;
-    let process = system.process(root)?;
-    tree.insert(
-        (pid, process.start_time()),
-        ChildProcess {
-            pid,
-            status: process.status(),
-            start_time: process.start_time(),
-            name: process.name().to_string_lossy().into_owned(),
-            parent_pid: process.parent().map_or(0, |p| p.as_u32()),
-        },
-    );
+    // The tree comes from the table every sampler shares; only this
+    // session's own processes are then read for their counters.
+    let table = process_table();
+    let mut tree = table.descendants(pid)?;
+    let root = table.get(pid)?;
+    tree.insert((pid, root.start_time), root.clone());
     let pids: Vec<_> = tree.values().map(|p| Pid::from_u32(p.pid)).collect();
-    let mut kind = minimal;
+    let mut system = System::new();
+    let mut kind = ProcessRefreshKind::nothing().without_tasks();
     if opts.cpu {
         kind = kind.with_cpu();
     }

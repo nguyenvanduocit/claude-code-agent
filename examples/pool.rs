@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
     let pool = SessionPool::new(PoolConfig {
         max_sessions: 3,
         options: SessionOptions { setting_sources: Some(vec![]), ..Default::default() },
+        ..Default::default()
     });
     let t = std::time::Instant::now();
     let warmed = pool.warm(3).await;

@@ -36,6 +36,8 @@ mod extensions;
 
 fn main() {
     match std::env::var(ROLE).as_deref() {
+        #[cfg(feature = "multi-account")]
+        Ok("accounts") => accounts_cli(),
         #[cfg(feature = "runtime")]
         Ok("runtime_cli") => runtime_cli(),
         #[cfg(unix)]
@@ -58,6 +60,16 @@ fn main() {
         Ok("append_cli") => append_cli(),
         Ok("supersedes_cli") => supersedes_cli(),
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
+        Ok("idle_cli") => {
+            handshake();
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                answer(&line);
+            }
+        }
+        Ok("slow_cli") => {
+            std::fs::write(std::env::var(PID_FILE).unwrap(), std::process::id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(600));
+        }
         _ => {
             let rt = tokio::runtime::Runtime::new().unwrap();
             #[cfg(unix)]
@@ -65,6 +77,8 @@ fn main() {
             rt.block_on(extensions::checks());
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
+            #[cfg(feature = "multi-account")]
+            rt.block_on(account_switching());
             #[cfg(feature = "runtime")]
             rt.block_on(runtime_turns());
             rt.block_on(settings_handshake());
@@ -75,6 +89,7 @@ fn main() {
             rt.block_on(exit_fails_requests_while_stdout_is_held());
             rt.block_on(append_tool_call_pairs_and_waits());
             rt.block_on(assistant_frames_preserve_supersession());
+            rt.block_on(pool_ends_idle_and_abandoned_sessions());
         }
     }
 }
@@ -106,8 +121,13 @@ fn answer(line: &str) {
 /// Answer `initialize` and `get_binary_version`.
 fn handshake() {
     let mut lines = std::io::stdin().lock().lines();
-    for _ in 0..2 {
-        answer(&lines.next().unwrap().unwrap());
+    for i in 0..2 {
+        let line = lines.next().unwrap().unwrap();
+        if i == 0 && let Ok(expected) = std::env::var("TEST_APPEND_PROMPT") {
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["request"]["appendSystemPrompt"], expected);
+        }
+        answer(&line);
     }
 }
 
@@ -448,6 +468,40 @@ async fn append_tool_call_pairs_and_waits() {
     println!("fake_cli: append_tool_call sends a paired tool_use/tool_result, waits for its result, refuses while busy");
 }
 
+/// An idle pooled session is closed after `idle_timeout`, and a cancelled
+/// `warm` ends the CLI it was still starting.
+async fn pool_ends_idle_and_abandoned_sessions() {
+    use claude_code_agent::{PoolConfig, SessionPool};
+    let pool = SessionPool::new(PoolConfig {
+        max_sessions: 2,
+        options: opts("idle_cli", &[]),
+        idle_timeout: Some(Duration::from_millis(300)),
+    });
+    let lease = pool.acquire().await.expect("acquire");
+    let pid = lease.pid().expect("pid");
+    drop(lease);
+    assert!(alive(pid), "a returned session stays for the next checkout");
+    tokio::task::spawn_blocking(move || wait_for(|| (!alive(pid)).then_some(()))).await.unwrap();
+    // The pool still serves checkouts after its idle sessions expired.
+    let lease = pool.acquire().await.expect("acquire after expiry");
+    assert_ne!(lease.pid(), Some(pid));
+    lease.close().await;
+
+    let file = pid_file("slow");
+    let _ = std::fs::remove_file(&file);
+    let slow = SessionPool::new(PoolConfig {
+        max_sessions: 1,
+        options: opts("slow_cli", &[(PID_FILE, file.display().to_string())]),
+        idle_timeout: None,
+    });
+    let abandoned = tokio::time::timeout(Duration::from_millis(1500), slow.warm(1)).await;
+    assert!(abandoned.is_err(), "the CLI never answers initialize");
+    let started: u32 = std::fs::read_to_string(&file).expect("the CLI started").trim().parse().unwrap();
+    tokio::task::spawn_blocking(move || wait_for(|| (!alive(started)).then_some(()))).await.unwrap();
+    let _ = std::fs::remove_file(&file);
+    println!("fake_cli: the pool closes idle sessions on time and ends a cancelled warm-up's CLI");
+}
+
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -557,9 +611,13 @@ async fn observe_activity() {
         tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
         let second = monitor.sample().await.unwrap().unwrap();
         assert!(second.processes.iter().any(|p| p.process.pid == root && p.cpu_percent.is_some()));
+        let mut observer = session.subscribe_bounded(1);
         session.mcp_call("test", serde_json::json!({}), McpCall {
             soft_error_result: true, ..Default::default()
         }).await.unwrap();
+        assert!(observer.recv().await.is_some());
+        assert!(observer.recv().await.is_none());
+        assert!(observer.lagged());
         for stage in [TaskStage::Started, TaskStage::Progress, TaskStage::Updated] {
             let frame = tasks.next().await.unwrap();
             assert_eq!(frame.stage, stage);
@@ -654,6 +712,173 @@ async fn settings_handshake() {
     }
 }
 
+#[cfg(feature = "multi-account")]
+fn accounts_cli() {
+    use serde_json::json;
+    handshake();
+    let mut token = std::env::var("CLAUDE_CODE_OAUTH_TOKEN").unwrap();
+    let mut turns = 0;
+    let mut last = String::new();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if msg["type"] == "update_environment_variables" {
+            assert_eq!(msg["variables"]["CLAUDE_CODE_OAUTH_TOKEN"], "fixture-b");
+            let ok = last != "deny";
+            if ok {
+                token = "fixture-b".into();
+            }
+            emit(&json!({"type":"control_response","response":{
+                "subtype":if ok {"success"} else {"error"}, "request_id":msg["request_id"]
+            }}));
+        } else if msg["request"]["subtype"] == "get_usage" {
+            emit(&json!({"type":"control_response","response":{"subtype":"success",
+                "request_id":msg["request_id"],"response":{"rate_limits":{"seven_day":{"utilization":35}}}}}));
+        } else if msg["type"] == "user" {
+            turns += 1;
+            last = msg["message"]["content"][0]["text"].as_str().unwrap().to_owned();
+            emit(&json!({"type":"user","isReplay":true,"uuid":msg["uuid"],"message":msg["message"]}));
+            if last == "hang" {
+                continue;
+            }
+            let rejected = token == "fixture-a" && last != "hello";
+            if rejected && last == "auth" {
+                emit(&json!({"type":"assistant","error":"authentication_failed","message":{"role":"assistant",
+                    "content":[{"type":"text","text":"synthetic refusal"}]}}));
+            } else if rejected {
+                if last == "lazy" {
+                    emit(&json!({"type":"assistant","error":"rate_limit","message":{"role":"assistant",
+                        "content":[{"type":"text","text":"synthetic refusal"}]}}));
+                }
+                if last == "delta" {
+                    emit(&json!({"type":"stream_event","event":{"type":"content_block_delta",
+                        "delta":{"type":"input_json_delta","partial_json":"{"}}}));
+                }
+                if last == "partial" {
+                    emit(&json!({"type":"assistant","message":{"role":"assistant",
+                        "content":[{"type":"text","text":"partial reply"}]}}));
+                }
+                emit(&json!({"type":"rate_limit_event","rate_limit_info":{
+                    "status":"rejected","rateLimitType":"five_hour","utilization":1.0,"resetsAt":4102444800_u64
+                }}));
+            }
+            emit(&json!({"type":"result","subtype":"success","is_error":rejected,
+                "result":format!("{turns}-{last}"),"usage":{"input_tokens":3,"output_tokens":1}}));
+        } else {
+            answer(&line);
+        }
+    }
+}
+
+#[cfg(feature = "multi-account")]
+async fn account_switching() {
+    use claude_code_agent::multi_account::{AccountConfig, AccountManager, Error, Event};
+    let manager = AccountManager::with_initialize(
+        opts("accounts", &[("TEST_APPEND_PROMPT", "common".into())]),
+        Initialize { append_system_prompt: Some("common".into()), ..Default::default() },
+    );
+    let mut config = AccountConfig::new("a", "A", "fixture-a");
+    config.max_live_sessions = Some(1);
+    config.idle_timeout = Some(Duration::from_millis(250));
+    manager.add(config).unwrap();
+    let mut held = manager.conversation(None);
+    held.switch_to("a").await.unwrap();
+    assert_eq!(manager.prompt("hello").await.unwrap_err(), Error::SessionLimit);
+    assert_eq!(manager.check("a").await.unwrap_err(), Error::SessionLimit);
+    assert_eq!(manager.remove("a"), Err(Error::Busy));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match manager.check("a").await {
+                Err(Error::SessionLimit) => tokio::time::sleep(Duration::from_millis(20)).await,
+                result => { result.unwrap(); break; }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(held.prompt("hello").await.unwrap_err(), Error::Interrupted);
+    manager.shutdown().await;
+
+    let lazy = AccountManager::new(opts("accounts", &[]));
+    lazy.set_account_provider(|request| async move {
+        use claude_code_agent::multi_account::AccountReason;
+        let id = match request.reason {
+            AccountReason::Unavailable => {
+                assert!(request.tried.is_empty());
+                "a"
+            }
+            AccountReason::AuthenticationFailed => unreachable!(),
+            AccountReason::RateLimited => {
+                assert_eq!(request.previous.as_deref(), Some("a"));
+                assert_eq!(request.tried, ["a"]);
+                "b"
+            }
+        };
+        Ok(Some(AccountConfig::new(id, id, format!("fixture-{id}"))))
+    })
+    .unwrap();
+    let mut lazy_chat = lazy.conversation(None);
+    assert_eq!(lazy_chat.prompt("lazy").await.unwrap().result.as_deref(), Some("2-lazy"));
+    assert_eq!(lazy_chat.account_id(), Some("b"));
+    assert_eq!(lazy.list().len(), 2);
+    lazy.shutdown().await;
+
+    let managed = AccountManager::new(opts("accounts", &[]));
+    for id in ["a", "b"] {
+        managed.add(AccountConfig::new(id, id, format!("fixture-{id}"))).unwrap();
+    }
+    let mut auth_chat = managed.conversation(Some("a"));
+    assert_eq!(auth_chat.prompt("auth").await.unwrap().result.as_deref(), Some("2-auth"));
+    assert!(!managed.list()[0].enabled);
+    assert!(tokio::time::timeout(Duration::from_millis(100), auth_chat.prompt("hang")).await.is_err());
+    assert_eq!(managed.list()[1].running, 0);
+    assert_eq!(auth_chat.prompt("next").await.unwrap_err(), Error::Interrupted);
+    managed.shutdown().await;
+
+    for (scenario, include_partial) in [("retry", false), ("partial", false), ("partial", true), ("delta", true), ("deny", false)] {
+        let manager = AccountManager::new(SessionOptions { include_partial, ..opts("accounts", &[]) });
+        let mut events = manager.subscribe();
+        for id in ["a", "b"] {
+            manager.add(AccountConfig::new(id, id, format!("fixture-{id}"))).unwrap();
+        }
+        let monitor = manager.clone();
+        let watcher = tokio::spawn(async move { monitor.monitor(Duration::from_secs(300)).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.list()[1].last_checked.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.list()[0].quota["seven_day"].utilization, Some(0.35));
+        let mut chat = manager.conversation(Some("a"));
+        assert_eq!(chat.prompt("hello").await.unwrap().result.as_deref(), Some("1-hello"));
+        let result = chat.prompt(scenario).await;
+        match scenario {
+            "partial" | "delta" => assert_eq!(result.unwrap_err(), Error::Limited),
+            "deny" => assert_eq!(result.unwrap_err(), Error::Switch),
+            _ => {
+                assert_eq!(result.unwrap().result.as_deref(), Some("3-retry"));
+                assert_eq!(chat.account_id(), Some("b"));
+                assert_eq!(chat.prompt("next").await.unwrap().result.as_deref(), Some("4-next"));
+                assert_eq!(manager.list()[1].input_tokens, 6);
+            }
+        }
+        let status = manager.list();
+        assert_eq!((status[0].succeeded, status[0].failed, status[0].rate_limits), (1, 1, 1));
+        assert_eq!(status[0].cooldown_until, Some(std::time::UNIX_EPOCH + Duration::from_secs(4102444800)));
+        let mut switches = 0;
+        while let Ok(event) = events.try_recv() {
+            assert!(!format!("{event:?}").contains("fixture-"));
+            if let Event::Switched { conversation, from, to } = event {
+                assert_eq!(conversation, chat.id());
+                assert_eq!((from.as_str(), to.as_str()), ("a", "b"));
+                switches += 1;
+            }
+        }
+        assert_eq!(switches, usize::from(scenario == "retry"));
+        manager.shutdown().await;
+        watcher.await.unwrap().unwrap();
+    }
+}
+
 #[cfg(feature = "runtime")]
 fn runtime_cli() {
     use serde_json::json;
@@ -698,11 +923,12 @@ fn runtime_cli() {
 async fn runtime_turns() {
     use claude_code_agent::runtime::{Checkpoint, Complexity, ContextPolicy, Error, Job, Runtime};
     let dir = tempfile::tempdir().unwrap();
-    let mut options = opts("runtime_cli", &[]);
+    let mut options = opts("runtime_cli", &[("TEST_APPEND_PROMPT", "role".into())]);
     options.record = Some(dir.path().join("trace.jsonl"));
     let rt = Runtime::start(Default::default(), options).await.unwrap();
     let mut job = Job::new("branch").branch(Checkpoint { session: "source".into(), message: Some("point".into()) });
     job.context = Some(ContextPolicy::default());
+    job.append_system_prompt = Some("role".into());
     job.cap = 500_000;
     job.complexity = Complexity::Complex;
     let result = rt.run(job.clone()).await.unwrap();
