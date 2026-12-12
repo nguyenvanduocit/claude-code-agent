@@ -144,3 +144,29 @@ fn common_hook_metadata_is_optional_and_preserves_wire_values() {
     assert_eq!(hook.effort_level(), Some("future-level"));
     assert_eq!(hook.extra["effort"]["level"], "future-level");
 }
+
+#[test]
+fn result_and_permission_metadata_survive_decoding() {
+    use claude_code_agent::{CanUseToolRequest, ResultMessage, UncheckedReason};
+    use serde_json::json;
+    let raw: ResultMessage = serde_json::from_value(json!({
+        "terminal_reason":"five_hour_line_reached",
+        "permission_denials":[
+            {"auto_mode_unchecked":"nobody_to_ask"}, {"auto_mode_unchecked":"future"},
+            {"auto_mode_unchecked":"no_verdict"}, {"auto_mode_unchecked":"no_check_in_session"}, {}
+        ]
+    })).unwrap();
+    let result = TurnResult::from(&raw);
+    assert!(raw.five_hour_line_reached() && result.five_hour_line_reached());
+    assert_eq!(raw.unchecked_reason(0), Some(UncheckedReason::NobodyToAsk));
+    assert_eq!(result.unchecked_reason(0), Some(UncheckedReason::NobodyToAsk));
+    assert_eq!(result.unchecked_reason(1), Some(UncheckedReason::Other("future")));
+    assert_eq!(result.unchecked_reason(2), Some(UncheckedReason::NoVerdict));
+    assert_eq!(result.unchecked_reason(3), Some(UncheckedReason::NoCheckInSession));
+    assert_eq!(result.unchecked_reason(4), None);
+    assert_eq!(result.unchecked_reason(5), None);
+    let request: CanUseToolRequest = serde_json::from_value(json!({
+        "tool_name":"Read", "input":{}, "non_blocking":true, "auto_mode_unchecked":true
+    })).unwrap();
+    assert!(request.non_blocking() && request.auto_mode_unchecked());
+}

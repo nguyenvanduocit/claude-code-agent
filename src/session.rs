@@ -86,6 +86,9 @@ pub enum SessionError {
         /// `MIN_CLI_VERSION`.
         min: &'static str,
     },
+    /// Inline delivery requires an object and an explicit acknowledgement from the CLI.
+    #[error("initialize settings: {0}")]
+    InitializeSettings(&'static str),
     /// A recording passed to `replay` that cannot be replayed.
     #[error("invalid recording: {0}")]
     InvalidRecording(String),
@@ -227,6 +230,30 @@ macro_rules! opaque_debug {
     )*};
 }
 opaque_debug!(CanUseTool, OnElicitation, OnUserDialog, OnStderr);
+
+/// How a newly spawned CLI receives startup settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsDelivery {
+    /// Use the existing --settings argument, including path support.
+    #[default]
+    Argv,
+    /// Send JSON over stdin and require acknowledgement before exposing the session.
+    /// File paths are read as JSON relative to the session working directory.
+    Initialize,
+}
+
+/// Destination of an update_settings control request.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsSource {
+    /// Project-local outputStyle.
+    LocalSettings,
+    /// User effortLevel.
+    UserSettings,
+    /// Project entry in the user configuration. Accepts the user's explicit
+    /// hasClaudeMdExternalIncludesApproved choice as a string ("true" or "false").
+    ProjectConfig,
+}
 
 /// How to spawn and configure the CLI process.
 #[derive(Debug, Clone)]
@@ -572,6 +599,13 @@ impl Session {
     ///   2. write the `initialize` control request (with `opts.hooks`)
     ///   3. wait for its `control_response`
     pub async fn spawn(opts: SessionOptions, init: Initialize) -> Result<Self> {
+        Self::spawn_with_settings_delivery(opts, init, SettingsDelivery::Argv).await
+    }
+
+    /// Spawn with explicit settings delivery. Initialization never retries via argv.
+    pub async fn spawn_with_settings_delivery(
+        opts: SessionOptions, init: Initialize, delivery: SettingsDelivery,
+    ) -> Result<Self> {
         let binary = if opts.code_mode {
             // Patching an old CLI fails on its anchors; name the real cause.
             check_binary_version(&opts.binary).await?;
@@ -609,14 +643,22 @@ impl Session {
         if !opts.disallowed_tools.is_empty() {
             cmd.args(["--disallowedTools", &opts.disallowed_tools.join(",")]);
         }
-        let settings = match (&opts.settings, opts.code_mode) {
+        let settings = match (&opts.settings, opts.code_mode || delivery == SettingsDelivery::Initialize) {
             // The Code Mode env var must be merged into the settings object.
             (Some(serde_json::Value::String(path)), true) => {
                 Some(read_settings_file(path, opts.cwd.as_deref()).await?)
             }
             (settings, _) => settings.clone(),
         };
+        let mut startup_settings = None;
         match settings_arg(settings, opts.code_mode)? {
+            Some(settings) if delivery == SettingsDelivery::Initialize => {
+                if !settings.is_object() {
+                    return Err(SessionError::InitializeSettings("expected a JSON object"));
+                }
+                cmd.arg("--initialize-fields=settings");
+                startup_settings = Some(settings);
+            }
             // A string is a settings file path; anything else is inline JSON.
             Some(serde_json::Value::String(path)) => {
                 cmd.args(["--settings", &path]);
@@ -686,7 +728,7 @@ impl Session {
             #[cfg(windows)]
             job,
         };
-        Self::connect(transport, opts, init, record).await
+        Self::connect(transport, opts, init, record, startup_settings).await
     }
 
     /// Run the session over an already-started CLI (process or replay) and
@@ -696,6 +738,7 @@ impl Session {
         opts: SessionOptions,
         mut init: Initialize,
         record: Option<tokio::fs::File>,
+        startup_settings: Option<serde_json::Value>,
     ) -> Result<Self> {
         let Transport {
             stdin,
@@ -783,9 +826,17 @@ impl Session {
 
         init.hooks = opts.hooks.initialize_config();
         let body = serde_json::to_value(&init)?;
-        let body = with_subtype(body, "initialize");
+        let mut body = with_subtype(body, "initialize");
+        let require_confirmation = startup_settings.is_some();
+        if let Some(settings) = startup_settings {
+            body["settings"] = settings;
+        }
         let response = session.request_with_timeout(&body, INITIALIZE_TIMEOUT).await?;
         let _ = session.0.initialize_response.set(response);
+        if require_confirmation && session.settings_applied() != Some(true) {
+            session.close().await;
+            return Err(SessionError::InitializeSettings("CLI did not confirm settings_applied"));
+        }
         session.check_cli_version().await?;
         Ok(session)
     }
@@ -1038,6 +1089,13 @@ impl Session {
         self.control(&serde_json::json!({ "subtype": "list_models" })).await
     }
 
+    /// CLI acknowledgement of startup settings. Absent on older CLIs and
+    /// when no settings were sent in the handshake.
+    #[must_use]
+    pub fn settings_applied(&self) -> Option<bool> {
+        self.initialize_response()?.get("settings_applied")?.as_bool()
+    }
+
     /// Effective merged settings plus each source's raw settings.
     /// Source: binary `get_settings` schema
     pub async fn get_settings(&self) -> Result<serde_json::Value> {
@@ -1048,7 +1106,14 @@ impl Session {
     /// local settings (allowlist: `outputStyle`); otherwise the user's
     /// settings (`effortLevel` only). Source: binary `update_settings` schema
     pub async fn update_settings(&self, local: bool, settings: serde_json::Value) -> Result<serde_json::Value> {
-        let source = if local { "localSettings" } else { "userSettings" };
+        let source = if local { SettingsSource::LocalSettings } else { SettingsSource::UserSettings };
+        self.update_settings_for(source, settings).await
+    }
+
+    /// Write to the selected source using the CLI's own validation and writer.
+    pub async fn update_settings_for(
+        &self, source: SettingsSource, settings: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         self.control(&serde_json::json!({ "subtype": "update_settings", "source": source, "settings": settings }))
             .await
     }

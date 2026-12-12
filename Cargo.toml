@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-agent"
-version = "0.10.2"
+version = "0.10.3"
 rust-version = "1.88"
 edition = "2024"
 description = "Rust SDK for supervising Claude Code sessions, subagents and process trees, with typed hooks, per-process telemetry and deterministic replay"
@@ -11,11 +11,15 @@ keywords = ["claude", "claude-code", "anthropic", "agent", "sdk"]
 categories = ["api-bindings", "asynchronous"]
 include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [workspace]
 members = ["claude-code-agent-macros"]
 
 [features]
 default = []
+team-pool = []
 macros  = ["dep:claude-code-agent-macros"]
 
 [dependencies]
@@ -28,7 +32,7 @@ tracing      = "0.1"
 dashmap      = "6"
 
 # Exact: generated code calls this crate's `__private` items of the same release.
-claude-code-agent-macros      = { version = "=0.10.2", path = "claude-code-agent-macros", optional = true }
+claude-code-agent-macros      = { version = "=0.10.3", path = "claude-code-agent-macros", optional = true }
 
 tokio-stream = "0.1.19"
 async-stream = "0.3.6"
@@ -45,7 +49,7 @@ win32job = "2.1"
 tokio             = { version = "1", features = ["full"] }
 anyhow            = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-claude-code-agent-macros = { version = "=0.10.2", path = "claude-code-agent-macros" }
+claude-code-agent-macros = { version = "=0.10.3", path = "claude-code-agent-macros" }
 
 [[example]]
 name = "tools"

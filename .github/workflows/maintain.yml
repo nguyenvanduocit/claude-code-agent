@@ -27,7 +27,7 @@ jobs:
           [[ "$version" =~ ^2\.1\.[0-9]+$ ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          python3 -I scripts/upstream/audit.py "$version" evidence
+          python3 -I scripts/upstream/audit.py "$version" evidence --compare
           cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
           [[ $(cat evidence/status) != incomplete ]]
       - uses: actions/upload-artifact@v4
@@ -148,6 +148,7 @@ jobs:
           path: candidate
       - run: git apply --index candidate/candidate.patch
       - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --no-default-features
       - run: cargo test --locked --workspace --all-features
       - name: Audit patched SDK against the CLI
         env:
@@ -185,7 +186,7 @@ jobs:
               old, new, _, _, status = meta.split()
               if new != b"100644" or status not in (b"A", b"M"):
                   raise SystemExit("Unexpected candidate entry type")
-              if path not in (b"Cargo.toml", b"Cargo.lock", b"claude-code-agent-macros/Cargo.toml") and not re.fullmatch(
+              if path not in (b"README.md", b"Cargo.toml", b"Cargo.lock", b"claude-code-agent-macros/Cargo.toml") and not re.fullmatch(
                       rb"(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", path):
                   raise SystemExit("Unexpected candidate path")
           PYTHON

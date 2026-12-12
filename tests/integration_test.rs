@@ -451,7 +451,7 @@ async fn recent_sdk_hook_callbacks() -> anyhow::Result<()> {
         assert_eq!(payload.invoked_by(), Some("user"));
         match session.cli_version() {
             Some("2.1.341") => assert!(payload.model().is_none()),
-            Some("2.1.345") => {
+            Some("2.1.345" | "2.1.346") => {
                 assert!(payload.model().is_some());
                 assert!(payload.context_window_size().is_some_and(|size| size > 0));
             }
@@ -486,4 +486,36 @@ async fn recent_sdk_hook_callbacks() -> anyhow::Result<()> {
     mock.abort();
     std::fs::remove_dir_all(dir)?;
     result?
+}
+
+#[tokio::test]
+#[ignore = "requires a CLI supporting initialize settings, no credentials"]
+async fn initialize_settings_delivery() -> anyhow::Result<()> {
+    use claude_code_agent::{SettingsDelivery, SettingsSource};
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("sdk-settings-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("settings.json"), r#"{"outputStyle":"sdk-fixture"}"#)?;
+    let options = SessionOptions {
+        cwd: Some(dir.clone()), settings: Some(json!("settings.json")),
+        clear_env: true, strict_mcp_config: true, persist_session: false,
+        env: vec![
+            ("PATH".into(), std::env::var("PATH")?),
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()),
+            ("ANTHROPIC_API_KEY".into(), "local-fixture".into()),
+            ("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+        ], ..Default::default()
+    };
+    let session = Session::spawn_with_settings_delivery(
+        options, Initialize::default(), SettingsDelivery::Initialize,
+    ).await?;
+    assert_eq!(session.settings_applied(), Some(true));
+    assert_eq!(session.get_settings().await?["effective"]["outputStyle"], "sdk-fixture");
+    session.update_settings_for(SettingsSource::ProjectConfig,
+        json!({"hasClaudeMdExternalIncludesApproved":"false"})).await?;
+    session.close().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

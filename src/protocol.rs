@@ -1132,7 +1132,46 @@ pub struct ResultMessage {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+/// Reason a permission denial carried no automatic verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UncheckedReason<'a> {
+    /// Automatic checking is unavailable for this session.
+    NoCheckInSession,
+    /// The check returned no verdict for this call.
+    NoVerdict,
+    /// The call required human approval and nobody was available.
+    NobodyToAsk,
+    /// A reason introduced by a newer CLI.
+    Other(&'a str),
+}
+
+impl<'a> UncheckedReason<'a> {
+    /// Decode one entry in a result's permission_denials array.
+    #[must_use]
+    pub fn from_denial(denial: &'a serde_json::Value) -> Option<Self> {
+        Some(match denial.get("auto_mode_unchecked")?.as_str()? {
+            "no_check_in_session" => Self::NoCheckInSession,
+            "no_verdict" => Self::NoVerdict,
+            "nobody_to_ask" => Self::NobodyToAsk,
+            other => Self::Other(other),
+        })
+    }
+}
+
 impl ResultMessage {
+    /// Whether the CLI ended the turn at the five-hour usage limit.
+    #[must_use]
+    pub fn five_hour_line_reached(&self) -> bool {
+        self.terminal_reason.as_deref() == Some("five_hour_line_reached")
+    }
+
+    /// Why the denial at this index had no automatic verdict, when reported.
+    #[must_use]
+    pub fn unchecked_reason(&self, index: usize) -> Option<crate::UncheckedReason<'_>> {
+        crate::UncheckedReason::from_denial(self.permission_denials.get(index)?)
+    }
+
     /// `success` subtype without `is_error`.
     #[must_use]
     pub fn is_success(&self) -> bool {

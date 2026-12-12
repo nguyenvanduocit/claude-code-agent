@@ -141,6 +141,20 @@ pub struct TurnResult {
     pub origin: Option<serde_json::Value>,
 }
 
+impl TurnResult {
+    /// Whether the CLI ended the turn at the five-hour usage limit.
+    #[must_use]
+    pub fn five_hour_line_reached(&self) -> bool {
+        self.terminal_reason.as_deref() == Some("five_hour_line_reached")
+    }
+
+    /// Why the denial at this index had no automatic verdict, when reported.
+    #[must_use]
+    pub fn unchecked_reason(&self, index: usize) -> Option<crate::UncheckedReason<'_>> {
+        crate::UncheckedReason::from_denial(self.permission_denials.get(index)?)
+    }
+}
+
 impl From<&ResultMessage> for TurnResult {
     fn from(r: &ResultMessage) -> Self {
         let usage = r.usage.as_ref();

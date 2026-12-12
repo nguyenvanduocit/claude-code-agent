@@ -90,7 +90,7 @@ pub async fn replay(path: impl AsRef<Path>, opts: SessionOptions) -> Result<Sess
             #[cfg(windows)]
             job: None,
         };
-    Session::connect(transport, opts, Initialize::default(), record).await
+    Session::connect(transport, opts, Initialize::default(), record, None).await
 }
 
 async fn fake_cli(io: tokio::io::DuplexStream, recording: Recording) {

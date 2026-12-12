@@ -127,6 +127,10 @@ pub mod protocol;
 pub mod replay;
 pub mod resources;
 pub mod session;
+#[cfg(feature = "team-pool")]
+mod team;
+#[cfg(feature = "team-pool")]
+pub use team::{TeamPool, TeamPoolError};
 
 // ── Top-level re-exports ───────────────────────────────────────────────────────
 
@@ -145,7 +149,7 @@ pub use protocol::{
     Autocompact, Effort, PermissionMode, PermissionPrompts, Thinking, ThinkingDisplay,
     // Inbound
     InboundMessage, SystemMessage, AssistantMessage, ResultMessage, UsageSummary,
-    BackgroundTask, TurnErrorKind,
+    BackgroundTask, TurnErrorKind, UncheckedReason,
     // Control
     ToolDecision, HookOutput, HookDecision, ControlRequest, ControlRequestBody,
     ControlResponse, CanUseToolRequest, ElicitationRequest, ElicitationResponse, UserDialogBehavior, UserDialogRequest, UserDialogResponse,
@@ -158,7 +162,7 @@ pub use protocol::{
 };
 pub use session::{
     CanUseTool, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
-    SessionOptions, WeakSession,
+    SessionOptions, SettingsDelivery, SettingsSource, WeakSession,
 };
 
 /// Re-exports used by code generated from `#[claude_tool]`. Not public API.

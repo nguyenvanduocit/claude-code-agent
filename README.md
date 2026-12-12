@@ -15,7 +15,7 @@ You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session
 
 ```toml
 [dependencies]
-claude-code-agent = "0.10"
+claude-code-agent = "0.10.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -71,6 +71,34 @@ Set these in `SessionOptions` before spawning:
 
 Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`.
 
+## Delivering startup settings
+
+`Session::spawn` passes settings through `--settings`. On a CLI that supports startup settings over stdin (tested on 2.1.346), choose `SettingsDelivery::Initialize` to keep the inline JSON off the initial command line. A string in `SessionOptions::settings` names a JSON file relative to the session working directory.
+
+```rust
+use claude_code_agent::{Initialize, Session, SessionError, SessionOptions, SettingsDelivery};
+
+async fn start() -> Result<Session, SessionError> {
+    let opts = SessionOptions {
+        settings: Some(serde_json::json!({"outputStyle": "concise"})),
+        ..Default::default()
+    };
+    Session::spawn_with_settings_delivery(opts, Initialize::default(), SettingsDelivery::Initialize).await
+}
+```
+
+The example uses `serde_json = "1"`. When the SDK sends startup settings through this handshake, it waits for `settings_applied: true`. A missing or negative acknowledgement closes the session and returns `SessionError::InitializeSettings`. Check `session.settings_applied()` for the acknowledgement and `session.get_settings().await?` for the effective configuration.
+
+For later writes, call `session.update_settings_for(source, settings).await?`. The CLI validates the destination and values.
+
+| Source | Accepted setting |
+|---|---|
+| `SettingsSource::LocalSettings` | `outputStyle` |
+| `SettingsSource::UserSettings` | `effortLevel` |
+| `SettingsSource::ProjectConfig` | `hasClaudeMdExternalIncludesApproved`, the user's explicit choice as the string `"true"` or `"false"` |
+
+The existing `update_settings(local, settings)` selects local settings for `true` and user settings for `false`.
+
 ## What a prompt sends back
 
 `agent.prompt(...)` returns a stream of `AgentEvent`s for that prompt:
@@ -84,6 +112,8 @@ Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`
 | `System`, `Other` | Everything else the CLI reports, such as retries and rate limits |
 | `Done(TurnResult)` | Finished: the answer, cost, tokens and number of turns |
 | `Error(TurnError)` | Failed; `kind` says why: `MaxTurns`, `MaxBudget`, `Api`, `Cancelled`, … |
+
+On both `ResultMessage` and `TurnResult`, `five_hour_line_reached()` identifies the five-hour limit. For a failed turn, inspect `TurnError::result` when present. Use `unchecked_reason(index)` with an index into `permission_denials` to distinguish `NoCheckInSession`, `NoVerdict`, `NobodyToAsk` and `Other(&str)`. A missing reason or out-of-range index returns `None`. On a live permission request, `CanUseToolRequest::non_blocking()` tells the host whether the CLI has already moved on.
 
 To get the answer as JSON, set `Initialize::json_schema`. The value arrives in `TurnResult::structured_output` (see `examples/structured_output.rs`).
 
@@ -259,6 +289,37 @@ let fast = pool.acquire_with(Checkout { model: Some("haiku".into()), ..Default::
 
 Dropping a pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
 
+## Team pools
+
+Enable the optional `team-pool` feature to give each member an independent queue, concurrency limit and cooldown.
+
+```toml
+[dependencies]
+claude-code-agent = { version = "0.10.3", features = ["team-pool"] }
+```
+
+Resolve the member ID from the authenticated user in your application. Supply a separate CLI environment, working directory and recording path for each member. The host handles sign-in. Register members at startup, then share the registry with `Arc<TeamPool>`.
+
+```rust
+use claude_code_agent::{Checkout, PoolConfig, PooledSession, TeamPool, TeamPoolError};
+use std::time::Duration;
+
+fn registry(alice: PoolConfig, bob: PoolConfig) -> Result<TeamPool, TeamPoolError> {
+    let mut team = TeamPool::default();
+    team.register("alice".into(), alice)?;
+    team.register("bob".into(), bob)?;
+    Ok(team)
+}
+
+async fn checkout(team: &TeamPool, member: &str) -> Result<PooledSession, TeamPoolError> {
+    team.acquire(member, Checkout::default(), Duration::from_secs(30)).await
+}
+```
+
+When your host receives a 15-second retry delay for Alice, call `team.retry_after("alice", Duration::from_secs(15))?`. Alice’s next checkout waits for that delay and available capacity. Bob’s queue proceeds independently. Overlapping delays use the latest deadline. The checkout timeout includes waiting, session reset and CLI startup.
+
+Keep the returned `PooledSession` alive until the turn and all uses of its session finish. The host decides whether a previously submitted prompt is safe to repeat. Each checkout stays with its registered member.
+
 ## Testing without the CLI
 
 Record a live session once, then replay it in tests with no process and no API cost:
@@ -294,12 +355,15 @@ Runnable programs for each feature are in `examples/`.
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.10.0 -m v0.10.0 && git push origin v0.10.0
+git tag -a v0.10.3 -m v0.10.3
+git push origin v0.10.3
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
 
 After a Claude Code update, run `python3 -I scripts/cli-parity.py` to list new CLI flags and requests the SDK doesn't support yet. For AOT executables, pass `--sdk-types /path/to/sdk.d.ts` using the official Agent SDK declaration for the matching CLI release (e.g. SDK 0.3.345 for CLI 2.1.345). Deliberate gaps and their reasons are in `scripts/cli-parity-ignore.txt`.
+
+Run `python3 -I scripts/upstream/audit.py 2.1.346 target/audit --compare` to compare the companion SDK declarations with the preceding published patch. Inspect `sdk.diff`, `hook-contracts.json`, `report.md` and `status` in the output directory. The audit checks startup settings, update destinations and selected result values, then runs offline CLI probes against the downloaded version. A clean report covers the checks listed in the report.
 
 To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. For builds containing JS source, it unpacks the installed `claude` binary into `target/claude-src/<version>/`; `DESIGN.md` cites those files as `chunk-*.js:line`.
 

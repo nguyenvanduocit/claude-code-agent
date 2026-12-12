@@ -35,9 +35,9 @@ def main():
     if not files:
         print("No release candidate")
         return
-    if not all(re.fullmatch(r"(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", f)
+    if not all((f == "README.md" or re.fullmatch(r"(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", f))
                and Path(f).is_file() and not Path(f).is_symlink() for f in files):
-        raise ValueError("Candidate contains changes outside SDK source and tests")
+        raise ValueError("Candidate contains changes outside SDK source, tests and README.md")
     if not all(any(f.startswith(d) for f in files) for d in ("src/", "tests/")):
         raise ValueError("Expected both implementation and regression tests")
     git("diff", "--cached", "--check")

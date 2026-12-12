@@ -52,7 +52,26 @@ def common_hook_fields(types, report):
     return missing
 
 
-def audit(version, work, report, evidence):
+def compare_sdk(sdk, current, work, evidence, report):
+    """Keep an agent-readable declaration diff against the preceding published patch."""
+    import difflib
+
+    releases = json.loads(subprocess.check_output(
+        ["npm", "view", "@anthropic-ai/claude-agent-sdk", "versions", "--json"], text=True))
+    patches = [int(v.split(".")[-1]) for v in releases if re.fullmatch(r"0\.3\.\d+", v)]
+    prior = max((n for n in patches if n < int(sdk.split(".")[-1])), default=None)
+    if prior is None:
+        report.append("No earlier companion SDK patch available for comparison.")
+        return
+    previous = work / "previous.d.ts"
+    unpack_member(f"@anthropic-ai/claude-agent-sdk@0.3.{prior}", "package/sdk.d.ts", previous)
+    diff = difflib.unified_diff(previous.read_text().splitlines(), current.read_text().splitlines(),
+                                f"0.3.{prior}", sdk, lineterm="")
+    (evidence / "sdk.diff").write_text("\n".join(diff) + "\n")
+    report.append(f"Compared Agent SDK 0.3.{prior} to {sdk} in sdk.diff.")
+
+
+def audit(version, work, report, evidence, compare):
     system = {"Darwin": "darwin", "Linux": "linux"}[platform.system()]
     arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64"}[platform.machine()]
     binary = work / "claude"
@@ -72,6 +91,8 @@ def audit(version, work, report, evidence):
         raise ValueError("Review CLI to Agent SDK version mapping")
     types = evidence / "sdk.d.ts"
     unpack_member(f"@anthropic-ai/claude-agent-sdk@{sdk}", "package/sdk.d.ts", types)
+    if compare:
+        compare_sdk(sdk, types, work, evidence, report)
     cli_types = work / "embedded.d.ts"
     cli_types.write_text(embedded)
     compiler = work / "typescript"
@@ -82,6 +103,7 @@ def audit(version, work, report, evidence):
         cli_types, types.resolve(), (evidence / "hook-contracts.json").resolve()
     ], text=True)
     report.append(summary.strip())
+    differences = json.loads((evidence / "hook-contracts.json").read_text())["differences"]
     env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ["PATH"])
     parity = subprocess.run([sys.executable, "-I", SCRIPTS / "cli-parity.py", "--sdk-types", types],
                             env=env, capture_output=True, text=True)
@@ -89,21 +111,26 @@ def audit(version, work, report, evidence):
                    "```text\n" + (parity.stdout + parity.stderr).strip() + "\n```"])
     if parity.returncode and (parity.stderr or parity.returncode != 1):
         raise ValueError("Parity scan incomplete")
-    probe = subprocess.run(["cargo", "test", "--locked", "--test", "integration_test",
-                            "recent_sdk_hook_callbacks", "--", "--ignored", "--exact"],
-                           cwd=SCRIPTS.parent, env=env, capture_output=True, text=True)
-    if probe.returncode or "1 passed" not in probe.stdout:
-        print(probe.stdout, probe.stderr, file=sys.stderr)
-        report.append("Live Rust callback test failed. Inspect the run log for the failing assertion.")
-        return "review"
-    report.append("Real CLI passed the Rust Interrupt and PreSkillShellCommand callback test.")
-    return "review" if parity.returncode or hook_fields else "clean"
+    probes = ["recent_sdk_hook_callbacks"]
+    if "settings_applied?:" in types.read_text():
+        probes.append("initialize_settings_delivery")
+    for test in probes:
+        probe = subprocess.run(["cargo", "test", "--locked", "--test", "integration_test",
+                                test, "--", "--ignored", "--exact"],
+                               cwd=SCRIPTS.parent, env=env, capture_output=True, text=True)
+        if probe.returncode or "1 passed" not in probe.stdout:
+            print(probe.stdout, probe.stderr, file=sys.stderr)
+            report.append(f"Real CLI failed {test}. Inspect the run log for the failing assertion.")
+            return "review"
+        report.append(f"Real CLI passed {test}.")
+    return "review" if parity.returncode or hook_fields or differences else "clean"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--compare", action="store_true", help="Include previous SDK declaration diff")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
         parser.error("Expected a numeric CLI release")
@@ -111,7 +138,7 @@ def main():
     report = []
     with tempfile.TemporaryDirectory() as temp:
         try:
-            status = audit(args.version, Path(temp), report, args.output)
+            status = audit(args.version, Path(temp), report, args.output, args.compare)
         except (Exception, SystemExit) as exc:
             report.append(f"Analysis incomplete: {exc}")
             status = "incomplete"

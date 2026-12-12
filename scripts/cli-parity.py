@@ -122,6 +122,70 @@ def covered(src, name):
     return f'"{name}"' in src or re.search(rf"\bpub {re.escape(snake(name))}\b", src) is not None
 
 
+def rust_block(src, header):
+    match = re.search(rf"^{header}[^\n]*\{{(.*?)^\}}", src, re.M | re.S)
+    return match[1] if match else ""
+
+
+def session_method(src, name):
+    match = re.search(rf"^    (?:pub(?:\(crate\))? )?async fn {name}\(.*?^    \}}", src, re.M | re.S)
+    return match[0] if match else ""
+
+
+def request_covered(src, owner, field):
+    if owner == "initialize":
+        if field == "settings":
+            handshake = session_method(src, "connect")
+            return ('"--initialize-fields=settings"' in session_method(src, "spawn_with_settings_delivery")
+                    and re.search(r'body\["settings"\]\s*=', handshake) is not None)
+        return covered(rust_block(src, "pub struct Initialize "), field)
+    if owner == "update_settings":
+        return covered(session_method(src, "update_settings_for") or session_method(src, "update_settings"), field)
+    return covered(src, field)
+
+
+def contract_gaps(declarations, src):
+    """Compare string alternatives with their owning Rust types, including response-only fields."""
+    def field_type(owner, field):
+        block = re.search(rf"^(?:export )?declare type {owner} = \{{(.*?)^\}};", declarations, re.M | re.S)
+        if not block:
+            sys.exit(f"Cannot read {owner}")
+        match = re.search(rf"^    {field}\??: (.*?);", block[1], re.M)
+        return match[1] if match else ""
+
+    def literals(expression):
+        return re.findall(r"'([^']+)'", expression)
+
+    sources = literals(field_type("SDKControlUpdateSettingsRequest", "source"))
+    if not sources:
+        sys.exit("Cannot read update_settings.source alternatives")
+    variants = re.findall(r"^    (\w+),", rust_block(src, "pub enum SettingsSource "), re.M)
+    supported = {v[0].lower() + v[1:] for v in variants}
+    writer = session_method(src, "update_settings_for") or session_method(src, "update_settings")
+    if "source: SettingsSource" not in writer:
+        supported.clear()
+    for source in sources:
+        if source not in supported and f'"{source}"' not in writer:
+            yield f"update_settings.source={source}"
+
+    if field_type("SDKControlInitializeResponse", "settings_applied"):
+        if ('get("settings_applied")' not in rust_block(src, "impl Session ")
+                or "session.settings_applied()" not in session_method(src, "connect")):
+            yield "initialize.response.settings_applied"
+    if field_type("SDKControlPermissionRequest", "non_blocking"):
+        if 'get("non_blocking")' not in rust_block(src, "impl CanUseToolRequest "):
+            yield "can_use_tool.non_blocking"
+    reasons = field_type("SDKPermissionDenial", "auto_mode_unchecked")
+    for reason in literals(reasons):
+        if f'"{reason}"' not in rust_block(src, r"impl<'a> UncheckedReason<'a> "):
+            yield f"permission_denials.auto_mode_unchecked={reason}"
+    terminal = re.search(r"^export declare type TerminalReason = (.*);", declarations, re.M)
+    if terminal and "five_hour_line_reached" in literals(terminal[1]):
+        for owner in ("ResultMessage", "TurnResult"):
+            if '"five_hour_line_reached"' not in rust_block(src, f"impl {owner} "):
+                yield f"{owner}.terminal_reason=five_hour_line_reached"
+
+
 def public_subtypes(text):
     subtypes = {}
     for m in re.finditer(r'c\(\{subtype:[\w$]+\("([a-z_]+)"\)', text):
@@ -164,9 +228,11 @@ def main():
 
     missing_flags = [f for f in flags if f'"{f}"' not in src and f not in skip]
     missing_hooks = []
+    gaps = []
     if args.sdk_types:
         declarations = args.sdk_types.read_text()
         schemas = declaration_schemas(declarations)
+        gaps = list(contract_gaps(declarations, src))
         events = re.search(r"^export declare type HookEvent = ([^;]+);", declarations, re.M)
         rust_events = re.search(r"pub enum HookEventKind \{([^}]+)\}", src)
         if not events or not rust_events:
@@ -189,7 +255,7 @@ def main():
     missing_subtypes = [s for s in schemas if s != "user" and s not in skip and f'"{s}"' not in src]
     missing_fields = [
         f"{owner}.{field}" for owner, fields in schemas.items() if owner not in skip
-        for field in fields if not covered(src, field) and f"{owner}.{field}" not in skip
+        for field in fields if not request_covered(src, owner, field) and f"{owner}.{field}" not in skip
     ]
 
     print(f"claude {version}")
@@ -204,7 +270,9 @@ def main():
     print(f"fields: {len(missing_fields)} public fields not covered")
     for f in missing_fields:
         print(f"  {f}")
-    sys.exit(1 if missing_hooks or missing_flags or missing_subtypes or missing_fields else 0)
+    for gap in gaps:
+        print(f"  missing contract: {gap}")
+    sys.exit(1 if gaps or missing_hooks or missing_flags or missing_subtypes or missing_fields else 0)
 
 
 if __name__ == "__main__":

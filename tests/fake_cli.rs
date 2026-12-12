@@ -33,6 +33,7 @@ const REPLACEMENT_UUID: &str = "00000000-0000-4000-8000-000000000002";
 
 fn main() {
     match std::env::var(ROLE).as_deref() {
+        Ok("settings_cli") => settings_cli(),
         Ok("cli") => tree_cli(true),
         Ok("eof_cli") => tree_cli(false),
         Ok("activity_cli") => activity_cli(),
@@ -50,6 +51,9 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
+            rt.block_on(settings_handshake());
+            #[cfg(feature = "team-pool")]
+            rt.block_on(team_isolation());
             rt.block_on(observe_activity());
             rt.block_on(merged_prompts_end_together());
             rt.block_on(mcp_cancel_stays_in_its_session());
@@ -570,4 +574,89 @@ async fn observe_activity() {
         assert!(children.next().await.is_none() && monitor.sample().await.unwrap().is_none());
         assert!(samples.next().await.is_none());
     }).await.expect("activity observer timed out");
+}
+
+fn settings_cli() {
+    let args: Vec<_> = std::env::args().collect();
+    let mut lines = std::io::stdin().lock().lines();
+    let init: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let request = &init["request"];
+    assert_eq!(request["subtype"], "initialize");
+    let mode = std::env::var(WHO).unwrap();
+    let mut payload = serde_json::json!({});
+    if mode == "argv" {
+        assert!(args.windows(2).any(|pair| pair[0] == "--settings" && pair[1].contains("fixture")));
+        assert!(request.get("settings").is_none());
+    } else {
+        assert!(args.iter().any(|arg| arg == "--initialize-fields=settings"));
+        assert!(!args.iter().any(|arg| arg == "--settings" || arg.contains("fixture")));
+        assert_eq!(request["settings"]["outputStyle"], "fixture");
+        if mode != "missing" {
+            payload["settings_applied"] = serde_json::json!(mode == "true");
+        }
+    }
+    emit(&serde_json::json!({"type":"control_response", "response":{
+        "subtype":"success", "request_id":init["request_id"], "response":payload
+    }}));
+    for line in lines {
+        let line = line.unwrap();
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if msg["request"]["subtype"] == "update_settings" {
+            emit(&serde_json::json!({"type":"control_response", "response":{
+                "subtype":"success", "request_id":msg["request_id"], "response":msg["request"]
+            }}));
+        } else {
+            answer(&line);
+        }
+    }
+}
+
+async fn settings_handshake() {
+    use claude_code_agent::{SettingsDelivery, SettingsSource};
+    use serde_json::json;
+    for mode in ["argv", "true", "false", "missing"] {
+        let mut options = opts("settings_cli", &[(WHO, mode.into())]);
+        options.settings = Some(json!({"outputStyle":"fixture"}));
+        let init = Initialize::default();
+        let result = if mode == "argv" {
+            Session::spawn(options, init).await
+        } else {
+            Session::spawn_with_settings_delivery(options, init, SettingsDelivery::Initialize).await
+        };
+        if matches!(mode, "false" | "missing") {
+            assert!(matches!(result, Err(SessionError::InitializeSettings(_))));
+            continue;
+        }
+        let session = result.unwrap();
+        assert_eq!(session.settings_applied(), (mode == "true").then_some(true));
+        for (local, source) in [(true, "localSettings"), (false, "userSettings")] {
+            assert_eq!(session.update_settings(local, json!({})).await.unwrap()["source"], source);
+        }
+        let settings = json!({"hasClaudeMdExternalIncludesApproved":"false"});
+        let sent = session.update_settings_for(SettingsSource::ProjectConfig, settings.clone()).await.unwrap();
+        assert_eq!(sent["source"], "projectConfig");
+        assert_eq!(sent["settings"], settings);
+        session.close().await;
+    }
+}
+
+#[cfg(feature = "team-pool")]
+async fn team_isolation() {
+    use claude_code_agent::{Checkout, PoolConfig, TeamPool, TeamPoolError};
+    let mut team = TeamPool::default();
+    let mut options = opts("settings_cli", &[(WHO, "argv".into())]);
+    options.settings = Some(serde_json::json!({"outputStyle":"fixture"}));
+    let config = PoolConfig { max_sessions: 1, options };
+    team.register("a".into(), config.clone()).unwrap();
+    team.register("b".into(), config.clone()).unwrap();
+    assert!(matches!(team.register("a".into(), config), Err(TeamPoolError::DuplicateMember)));
+    let short = Duration::from_millis(30);
+    let acquire = |id, timeout| team.acquire(id, Checkout::default(), timeout);
+    assert!(matches!(acquire("missing", short).await, Err(TeamPoolError::UnknownMember)));
+    team.retry_after("a", Duration::from_secs(60)).unwrap();
+    team.retry_after("a", Duration::ZERO).unwrap();
+    assert!(matches!(acquire("a", short).await, Err(TeamPoolError::Timeout)));
+    let b = acquire("b", Duration::from_secs(10)).await.unwrap();
+    assert!(matches!(acquire("b", short).await, Err(TeamPoolError::Timeout)));
+    b.close().await;
 }
