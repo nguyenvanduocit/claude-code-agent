@@ -111,7 +111,7 @@ def audit(version, work, report, evidence, compare):
                    "```text\n" + (parity.stdout + parity.stderr).strip() + "\n```"])
     if parity.returncode and (parity.stderr or parity.returncode != 1):
         raise ValueError("Parity scan incomplete")
-    probes = ["recent_sdk_hook_callbacks"]
+    probes = ["recent_sdk_hook_callbacks", "native_session_controls"]
     if "settings_applied?:" in types.read_text():
         probes.append("initialize_settings_delivery")
     for test in probes:

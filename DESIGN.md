@@ -134,56 +134,12 @@ Host → CLI: `{"type":"control_response","response":{"subtype":"success","reque
 
 ---
 
-## Code Mode (forced on through a patched CLI copy)
+## CLI compatibility
 
-The stock CLI (verified 2.1.329) refuses Code Mode for every non-interactive session.
-Its opt-in check returns `"entrypoint"` when `!isInteractive()` or
-`CLAUDE_CODE_ENTRYPOINT !== "cli"`, so `-p` and stream-json sessions (every SDK)
-never get the `REPL` tool. The check also refuses:
-
-- the env var set only in the shell (`own_settings`); it must also come from settings
-- models older than Opus/Sonnet 5.5 (Fable/Mythos 5.2)
-- non-first-party providers, OTEL tracing, HIPAA
-- the `tengu_rustling_blossom` server gate being closed
-- the one-time caveats dialog not yet accepted (`codeModeCaveatsAcceptedV1`)
-
-`SessionOptions::code_mode = true` (`src/code_mode.rs`) runs a patched copy instead:
-
-1. Find the opt-in module in Bun's embedded module graph: it is the module whose
-   source contains `"tengu_rustling_blossom"`.
-2. Make same-length edits to its source. The eligibility check returns early, the
-   caveats count as accepted, and the gate counts as open. Each anchor is a regex
-   over minified names and must match exactly once, otherwise spawning fails with
-   `CodeModeError::AnchorCount`.
-3. Zero the module's bytecode pointer. Bun runs the precompiled JSC bytecode when
-   it is present, and the bytecode ignores source edits (verified). With the
-   pointer zeroed, Bun compiles the patched source.
-4. On macOS, re-sign ad hoc with the stock entitlements (JIT). Without them the
-   modified binary is killed.
-5. Cache the copy in `~/.cache/claude-code-agent/code-mode/<name>-<size>-<mtime>-sdk<version>/claude`
-   (`$XDG_CACHE_HOME` when set). The first spawn takes about 6 s; later spawns reuse
-   the copy, and a CLI update or a new SDK version builds a new one. Each build
-   records its source path; a build whose source CLI changed or is gone is deleted,
-   so builds for other installed CLIs stay.
-6. Trust the cache only while it is private. With neither `$XDG_CACHE_HOME` nor `$HOME`
-   set to an absolute path, spawning fails with `CodeModeError::NoCacheDir`; there is
-   no shared fallback such as `/tmp`, where another user could plant a binary. On every
-   spawn the cache base must be owned by the current user and not be world writable
-   (group writable is the norm with per-user groups), the SDK's directories and the
-   cached `claude` must be owned by the current user too, and they are set to 0700 and 0755. Anything else, or a symlinked
-   binary, fails with `CodeModeError::UnsafeCache`.
-   Before patching, `claude --version` is checked against `MIN_CLI_VERSION`, so an old
-   CLI fails with `SessionError::UnsupportedCliVersion` rather than an anchor error.
-7. Build into `claude.<pid>.<nanos>.partial` and rename it to `claude`. Under the build
-   lock, every spawn deletes temporary files whose pid is this process or no longer
-   alive, so a host killed mid-build leaves no 360 MB file behind. Files of a live pid
-   stay, since another host process may be building into the same directory.
-
-The SDK also passes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` in the process env and in
-`--settings` `env`. Verified live: `REPL` appears in `system/init.tools` and Claude
-calls it (`tests/integration_test.rs::code_mode_exposes_repl`, `examples/code_mode.rs`).
-
----
+The SDK starts the selected executable unchanged. Initialization and individual
+control responses determine support. Version strings are diagnostic metadata.
+Each turn advertises its tools in the system init frame. Code Mode detection
+uses that list and requires no cached binary or CLI source matching.
 
 ## Workflow / Background Tasks (HIGH)
 
@@ -213,7 +169,7 @@ Set `ENABLE_TOOL_SEARCH=1` in subprocess env to activate. Distinct from Code Mod
 claude-code-agent/
 ├── src/
 │   ├── lib.rs
-│   ├── code_mode.rs     # patched CLI copy with Code Mode forced on, cached
+│   ├── auth.rs          # interactive CLI login and status
 │   ├── protocol.rs      # wire types (control envelopes, frames, hook I/O)
 │   ├── session.rs       # process transport + reader/writer/watchdog, answers control requests
 │   ├── process_tree.rs  # Unix: process groups of the CLI's descendants, from the process table
@@ -296,10 +252,14 @@ whether or not the CLI exited by itself; dropping the session closes the job, wh
 ends what is in it. If the job cannot be set up, `taskkill /T /F` on the CLI's process
 tree is the fallback, which misses processes the CLI left behind once it exited.
 
-Out of reach: a process that a hook or tool detached and that outlived it (`(cmd &)` in
-a hook, `nohup cmd &`). Its parent is gone and its group and session are its own, so
-nothing links it to the CLI. macOS does not expose other processes' environment for
-system binaries, so an environment marker cannot find it either (tried).
+A random per-launch environment marker identifies orphaned processes reparented
+to PID 1. The SDK considers processes of the same user started since launch,
+checks the marker again before escalation and signals only matching PIDs.
+On macOS, `track_shell_children` uses the CLI shell prefix to keep a private
+file open on fd 9. The SDK checks the file and descriptor using lsof before
+each signal. This covers system binaries whose environment macOS hides.
+Processes that close the descriptor and clear the marker can escape cleanup.
+Replay creates no marker and performs no orphan scans.
 
 Exit is detected from the process, not from stderr or stdout EOF: a tool the CLI
 started can inherit either pipe and hold it open after the CLI is gone. `is_alive()`
@@ -379,8 +339,3 @@ Source: `chunk-zhqawkqb.createDeviceHooksWorker.js`
 
 Protocol: `register_device_hooks` with `instance_id`, `hooks[]`, `templates[]`, `worker_epoch`.
 Lease: 300 s. Response: `status`, `lease_s`, `lease_expires_at`, `accepted`, `ignored`, `ignored_ids`, `replaced_owner`.
-
-## Open Items
-
-1. **Code Mode patch anchors** are regexes over minified code; a CLI release that reshapes the opt-in module needs new anchors (spawn fails loudly until then).
-

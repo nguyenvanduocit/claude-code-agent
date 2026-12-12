@@ -1,7 +1,6 @@
 //! Run Claude Code from Rust.
 //!
-//! Each [`Session`] keeps one `claude` process running (Claude Code CLI
-//! 2.1.329 or newer). Send prompts with [`Agent`], approve or block tools with
+//! Each [`Session`] keeps one `claude` process running. Send prompts with [`Agent`], approve or block tools with
 //! hooks and [`CanUseTool`], give Claude tools written in Rust, run many
 //! sessions with [`SessionPool`], and replay recorded sessions in tests.
 //!
@@ -112,8 +111,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod agent;
+pub mod auth;
 pub mod background;
-pub mod code_mode;
 pub mod compaction;
 pub mod fs_events;
 pub mod hooks;
@@ -132,6 +131,7 @@ pub mod session;
 
 // ── Top-level re-exports ───────────────────────────────────────────────────────
 
+pub use auth::{ClaudeAuth, LoginMethod};
 pub use agent::{Agent, AgentError, AgentEvent, AgentStream, TurnError, TurnResult};
 pub use hooks::HookRegistry;
 pub use lifecycle::{ChildProcess, ChildProcessEvent, SessionState, TaskEvent, TaskStage};

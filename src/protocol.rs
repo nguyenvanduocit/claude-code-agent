@@ -322,8 +322,7 @@ pub struct UserMessage {
     /// `Some(false)`: append to the conversation without starting a turn.
     #[serde(default, rename = "shouldQuery", skip_serializing_if = "Option::is_none")]
     pub should_query: Option<bool>,
-    /// ISO 8601 time the message was created. Part of the wire schema, but
-    /// CLI 2.1.329 records its own receive time in the echo and transcript.
+    /// Host creation time. The SDK associates it with the matching echo by UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     /// `Some(true)`: the host composed this text (the user did not type it).
@@ -881,7 +880,7 @@ impl SystemMessage {
         self.extra.get("tag").and_then(serde_json::Value::as_str)
     }
 
-    /// `REPL` or `Eval` in `tools[]` = Code Mode active (see `SessionOptions::code_mode`).
+    /// `REPL` or `Eval` in `tools[]` = Code Mode active.
     #[must_use]
     pub fn code_mode_active(&self) -> bool {
         self.tools.iter().any(|t| t == "REPL" || t == "Eval")
@@ -985,6 +984,12 @@ pub struct InboundUserMessage {
     /// Message uuid; for an echo, the host prompt's `UserMessage::uuid`.
     #[serde(default)]
     pub uuid: Option<String>,
+    /// Time reported by the CLI, which can differ from the host's clock.
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    /// Host creation time preserved by the SDK across recording and replay.
+    #[serde(default)]
+    pub client_timestamp: Option<String>,
     /// `isReplay`: echo of a host prompt.
     #[serde(default, rename = "isReplay")]
     pub is_replay: Option<bool>,
@@ -1034,6 +1039,12 @@ pub struct InboundToolResult {
 }
 
 impl InboundUserMessage {
+    /// Prefer the host creation time and fall back to the CLI timestamp.
+    #[must_use]
+    pub fn created_at(&self) -> Option<&str> {
+        self.client_timestamp.as_deref().or(self.timestamp.as_deref())
+    }
+
     /// The `tool_result` blocks of this frame.
     #[must_use]
     pub fn tool_results(&self) -> Vec<InboundToolResult> {

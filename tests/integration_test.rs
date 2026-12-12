@@ -319,19 +319,6 @@ async fn api_error_ends_turn_with_error() {
     assert!(error.message.contains("claude-nonexistent-9"), "{error}");
 }
 
-/// `code_mode` runs a patched CLI copy: the REPL tool exists and Claude uses it.
-#[tokio::test]
-#[ignore = "requires a real claude binary and valid credentials"]
-async fn code_mode_exposes_repl() {
-    let opts = SessionOptions { code_mode: true, setting_sources: Some(vec![]), ..Default::default() };
-    let session = Session::spawn(opts, Initialize::default()).await.expect("spawn");
-    let agent = Agent::new(session);
-    let (text, tools, _) = turn(&agent, "Use your REPL tool to compute 6*7 in JavaScript. Reply with just the number.").await;
-    eprintln!("tools={tools:?} text={text:?}");
-    assert!(tools.iter().any(|t| t == "REPL"), "REPL not used: {tools:?}");
-    assert!(text.contains("42"), "{text}");
-}
-
 /// A tool call the host appended is seen by the model on the next prompt,
 /// and again after the session is resumed.
 #[tokio::test]
@@ -518,4 +505,135 @@ async fn initialize_settings_delivery() -> anyhow::Result<()> {
     session.close().await;
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+/// Inspect the actual model request made by the installed CLI, without a live account.
+#[tokio::test]
+#[ignore = "requires Claude Code, uses a loopback fixture"]
+async fn native_session_controls() -> anyhow::Result<()> {
+    use claude_code_agent::{McpCall, SdkTool, ToolDef, ToolResult, UserMessage};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    let dir = std::env::temp_dir().join(format!("sdk-controls-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let opts = SessionOptions {
+        cwd: Some(dir.clone()), model: Some("haiku".into()), setting_sources: Some(vec![]),
+        clear_env: true, strict_mcp_config: true, persist_session: false,
+        dynamic_mcp_permissions: true,
+        #[cfg(target_os = "macos")]
+        track_shell_children: true,
+        #[cfg(unix)]
+        settings: Some(json!({"hooks":{"SessionStart":[{"hooks":[{
+            "type":"command","command":"nohup /bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! > sleeper.pid"
+        }]}]}})),
+        env: vec![
+            ("PATH".into(), std::env::var("PATH")?),
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()),
+            ("ANTHROPIC_API_KEY".into(), "local-fixture".into()),
+            ("ANTHROPIC_BASE_URL".into(), format!("http://{}", listener.local_addr()?)),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+        ], ..Default::default()
+    };
+    let check = timeout(Duration::from_secs(30), async {
+        assert!(opts.auth().logged_in().await?);
+        let init = Initialize { system_prompt_snapshot: Some(false), ..Default::default() };
+        let session = Session::spawn(opts, init).await?;
+        let tool = SdkTool::new(ToolDef { name: "echo".into(), ..Default::default() }, |_| async {
+            ToolResult::text("ok")
+        });
+        let server = SdkMcpServer::new("local").tool(tool).resource("ui://local/help", "text/plain", "help");
+        let reply = session.set_mcp_servers_with_permissions(
+            vec![server], Default::default(), vec!["mcp__local__echo".into()],
+        ).await?;
+        assert!(reply["errors"].is_null() || reply["errors"] == json!({}), "{reply}");
+        let result = session.mcp_call("mcp__local__echo", json!({}), McpCall::default()).await?;
+        assert_eq!(result["content"][0]["text"], "ok");
+        assert_eq!(session.mcp_read_resource("local", "ui://local/help").await?["contents"][0]["text"], "help");
+        session.set_system_prompt("SYSTEM_FIXTURE_489").await?;
+        let mut frames = session.subscribe();
+        let time = "2024-01-01T00:00:00Z";
+        session.send_prompt(&UserMessage::text("TURN_FIXTURE_489").with_timestamp(time)).await?;
+        let mut requested_tool = false;
+        let request = loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers).await? > 0 {}
+            let size = headers.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            }).unwrap_or(0);
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).await?;
+            let Ok(req) = serde_json::from_slice::<Value>(&body) else { continue };
+            if !headers.starts_with("POST /v1/messages") || !req["messages"].to_string().contains("TURN_FIXTURE_489") {
+                continue;
+            }
+            let mut events = [
+                json!({"type":"message_start","message":{"id":"msg_probe","type":"message","role":"assistant",
+                    "model":"claude-haiku-4-5","content":[],"stop_reason":null,"stop_sequence":null,
+                    "usage":{"input_tokens":5,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+                    "usage":{"output_tokens":1}}),
+                json!({"type":"message_stop"}),
+            ];
+            if !requested_tool {
+                events[1]["content_block"] = json!({"type":"tool_use","id":"toolu_123","name":"mcp__local__echo","input":{}});
+                events[2]["delta"] = json!({"type":"input_json_delta","partial_json":"{}"});
+                events[4]["delta"]["stop_reason"] = "tool_use".into();
+            }
+            let data: String = events.iter()
+                .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+                .collect();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+            socket.write_all(response.as_bytes()).await?;
+            if requested_tool {
+                let valid = req["messages"].as_array().unwrap().iter().any(|m| {
+                    m["content"].as_array().is_some_and(|items| items.iter().any(|item| {
+                        item["tool_use_id"] == "toolu_123" && item["is_error"] != true && item["content"].to_string().contains("ok")
+                    }))
+                });
+                assert!(valid, "missing successful tool response");
+                break req;
+            }
+            requested_tool = true;
+        };
+        assert!(request["model"].as_str().is_some_and(|m| m.contains("haiku")));
+        assert!(request["system"].to_string().contains("SYSTEM_FIXTURE_489"));
+        let mut echo = false;
+        while let Some(frame) = frames.recv().await {
+            match &*frame {
+                InboundMessage::User(u) if u.is_replay == Some(true) => echo = u.created_at() == Some(time),
+                InboundMessage::Result(_) => break,
+                _ => {}
+            }
+        }
+        assert!(echo);
+        assert!(session.code_mode_active().is_some());
+        #[cfg(unix)]
+        let sleeper = {
+            let id = std::fs::read_to_string(dir.join("sleeper.pid"))?.trim().parse::<i32>()?;
+            assert!(id > 1);
+            let pid = nix::unistd::Pid::from_raw(id);
+            assert!(nix::sys::signal::kill(pid, None).is_ok());
+            pid
+        };
+        session.close().await;
+        #[cfg(unix)]
+        if nix::sys::signal::kill(sleeper, None).is_ok() {
+            let _ = nix::sys::signal::kill(sleeper, nix::sys::signal::Signal::SIGTERM);
+            anyhow::bail!("nohup sleeper was still running");
+        }
+        anyhow::Ok(())
+    }).await;
+    std::fs::remove_dir_all(dir)?;
+    check?
 }

@@ -3,9 +3,8 @@
 //! The CLI starts hooks and Bash tools in process groups of their own
 //! (Node `detached: true`), so signalling the CLI's group misses them.
 //! While the CLI runs they are its descendants: `descendant_groups` walks
-//! the parent links of a process-table snapshot. A process that detached
-//! and outlived its parent (`(cmd &)` in a hook) has no link left and is
-//! out of reach.
+//! the parent links of a process-table snapshot. A per-launch marker also
+//! identifies orphans that retain their inherited environment.
 #![cfg(unix)]
 
 use std::collections::HashSet;
@@ -84,6 +83,144 @@ pub(crate) fn snapshot() -> Vec<Proc> {
         other => {
             tracing::debug!(?other, "could not read the process table");
             vec![]
+        }
+    }
+}
+
+/// An inherited nonce keeps reparented children identifiable without guessing
+/// from process names. Never log the marker or a process's environment.
+pub(crate) struct SessionMarker {
+    #[cfg(target_os = "macos")]
+    shell: Option<ShellMarker>,
+    entry: std::ffi::OsString,
+    started: u64,
+}
+
+impl SessionMarker {
+    pub(crate) fn install(cmd: &mut tokio::process::Command, _opts: &crate::SessionOptions) -> std::io::Result<Self> {
+        const KEY: &str = "CLAUDE_CODE_AGENT_PROCESS_SCOPE";
+        let nonce = uuid::Uuid::new_v4();
+        cmd.env(KEY, nonce.to_string());
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            shell: if _opts.track_shell_children { Some(ShellMarker::install(cmd, _opts)?) } else { None },
+            entry: format!("{KEY}={nonce}").into(),
+            started: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(1),
+        })
+    }
+
+    /// Only inspect recently orphaned candidates of our uid, then recheck
+    /// the nonce on each signal. Never signal an orphan's whole process group.
+    pub(crate) fn signal_orphans(&self, signal: nix::sys::signal::Signal) -> bool {
+        let found = self.signal_by_environment(signal);
+        #[cfg(target_os = "macos")]
+        let found = found | self.shell.as_ref().is_some_and(|shell| shell.signal(signal));
+        found
+    }
+
+    fn signal_by_environment(&self, signal: nix::sys::signal::Signal) -> bool {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        let basic = ProcessRefreshKind::nothing().without_tasks();
+        let orphans: Vec<_> =
+            snapshot().into_iter().filter(|p| p.ppid == 1 && p.pid > 1).map(|p| Pid::from_u32(p.pid as u32)).collect();
+        if orphans.is_empty() {
+            return false;
+        }
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&orphans), true, basic.with_user(UpdateKind::Always));
+        let uid = nix::unistd::geteuid().as_raw();
+        let candidates: Vec<_> = sys
+            .processes()
+            .iter()
+            .filter_map(|(pid, process)| {
+                (process.start_time() >= self.started && process.user_id().is_some_and(|id| **id == uid))
+                    .then_some(*pid)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&candidates),
+            true,
+            basic.with_environ(UpdateKind::Always),
+        );
+        let mut found = false;
+        for pid in candidates {
+            if let Some(process) = sys.process(pid)
+                && process.environ().contains(&self.entry)
+                && let Ok(raw) = i32::try_from(pid.as_u32())
+            {
+                found |= nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), signal).is_ok();
+            }
+        }
+        found
+    }
+}
+
+// macOS can hide system binaries' environment. Ask the CLI to pass a
+// read-only handle to its shell commands, including detached hooks.
+#[cfg(target_os = "macos")]
+struct ShellMarker {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "macos")]
+impl ShellMarker {
+    fn install(cmd: &mut tokio::process::Command, opts: &crate::SessionOptions) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        const PREFIX: &str = "CLAUDE_CODE_SHELL_PREFIX";
+        if opts.env.iter().any(|(key, _)| key == PREFIX) || (!opts.clear_env && std::env::var_os(PREFIX).is_some()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "track_shell_children requires an unused CLAUDE_CODE_SHELL_PREFIX",
+            ));
+        }
+        let path = std::env::temp_dir().canonicalize()?.join(format!("claude-shell-{}", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o400).open(&path)?;
+        // The CLI shell-quotes the command as the final argument. Keep
+        // the path in the environment so it cannot change the command.
+        cmd.env("CLAUDE_CODE_AGENT_FD", &path).env(PREFIX, r#"/bin/sh -c 9<"$CLAUDE_CODE_AGENT_FD""#);
+        Ok(Self { path, file })
+    }
+
+    fn intact(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(file), Ok(path)) = (self.file.metadata(), self.path.symlink_metadata()) else { return false };
+        file.dev() == path.dev() && file.ino() == path.ino()
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) -> bool {
+        if !self.intact() {
+            return false;
+        }
+        let Ok(output) = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-d", "9", "-u", &nix::unistd::geteuid().to_string(), "-t"])
+            .arg(&self.path)
+            .output()
+        else {
+            return false;
+        };
+        let mut found = false;
+        for pid in String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.parse::<i32>().ok()) {
+            if pid > 1 && pid as u32 != std::process::id() {
+                found |= nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).is_ok();
+            }
+        }
+        found
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ShellMarker {
+    fn drop(&mut self) {
+        if self.intact() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }

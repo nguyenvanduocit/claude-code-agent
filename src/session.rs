@@ -75,17 +75,6 @@ pub enum SessionError {
     /// (`SessionOptions::control_timeout` for requests after initialize).
     #[error("control request `{0}` timed out")]
     ControlTimeout(String),
-    /// Building the Code Mode binary failed.
-    #[error("code mode: {0}")]
-    CodeMode(#[from] crate::code_mode::CodeModeError),
-    /// The CLI is older than `MIN_CLI_VERSION`.
-    #[error("Claude Code {found} is older than {min}, the oldest version this SDK supports; run `claude update`")]
-    UnsupportedCliVersion {
-        /// Version the CLI reported.
-        found: String,
-        /// `MIN_CLI_VERSION`.
-        min: &'static str,
-    },
     /// Inline delivery requires an object and an explicit acknowledgement from the CLI.
     #[error("initialize settings: {0}")]
     InitializeSettings(&'static str),
@@ -119,8 +108,6 @@ const GROUP_GRACE: Duration = Duration::from_secs(2);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default of `SessionOptions::control_timeout`.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Oldest Claude Code version the wire protocol here is verified against.
-pub const MIN_CLI_VERSION: &str = "2.1.329";
 /// How long `close()` waits after closing stdin, and after each signal.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
@@ -196,13 +183,14 @@ impl OnStderr {
 /// Options of `Session::mcp_call`.
 #[derive(Debug, Clone, Default)]
 pub struct McpCall {
-    /// Tool-execution timeout (the CLI clamps it to 1 s – 10 min; default 2 min).
+    /// External tools use the CLI timeout bounds. In-process tools use
+    /// this deadline, then the server timeout or session control timeout.
     pub timeout: Option<Duration>,
     /// The result goes to a program, not a model: content comes back as
     /// the server's own MCP blocks.
     pub result_not_for_model: bool,
-    /// Decide the call as if the model made it (permission rules, hooks,
-    /// `can_use_tool`), instead of trusting the host.
+    /// Request CLI permission checks on external tools. For local tools,
+    /// require approval by the host's `can_use_tool` callback.
     pub check_permissions: bool,
     /// Request the tool error payload on supported CLIs. Inspect isError on successful replies.
     pub soft_error_result: bool,
@@ -256,7 +244,7 @@ pub enum SettingsSource {
 }
 
 /// How to spawn and configure the CLI process.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionOptions {
     /// Path of the `claude` executable. Default: `claude` (looked up on `PATH`).
     pub binary: PathBuf,
@@ -304,11 +292,6 @@ pub struct SessionOptions {
     pub persist_session: bool,
     /// `--name`: display name of the session.
     pub name: Option<String>,
-    /// Force Code Mode on: Claude gets the `REPL` tool and works by writing
-    /// JavaScript that calls its tools. The stock CLI refuses Code Mode for
-    /// SDK sessions, so this runs a patched copy of `binary`, built once and
-    /// cached (see `code_mode` module); the installed CLI is not modified.
-    pub code_mode: bool,
     /// Enable tool search: sets `ENABLE_TOOL_SEARCH=1`.
     /// Source: chunk-dnmy4w56.js:189
     pub tool_search: bool,
@@ -319,6 +302,14 @@ pub struct SessionOptions {
     /// Tool-permission handler; adds `--permission-prompt-tool stdio`.
     /// Source: `subprocess_cli.py:218`
     pub can_use_tool: Option<CanUseTool>,
+    /// Route permission prompts to the SDK to enable exact runtime MCP grants
+    /// with [`Session::set_mcp_servers_with_permissions`]. An explicit
+    /// `can_use_tool` callback always has the final decision.
+    pub dynamic_mcp_permissions: bool,
+    /// On macOS, also identify orphaned system executables by an inherited
+    /// file descriptor. Reserves fd 9 and `CLAUDE_CODE_SHELL_PREFIX`.
+    #[cfg(target_os = "macos")]
+    pub track_shell_children: bool,
     /// In-process tool servers. Their tools are added to `allowed_tools`
     /// automatically: the host defined them, so asking permission is noise.
     pub mcp_servers: Vec<SdkMcpServer>,
@@ -389,10 +380,9 @@ pub struct SessionOptions {
     /// Source: `subprocess_cli.py:275–280`
     pub setting_sources: Option<Vec<String>>,
     /// `--settings`: inline settings object (permissions, env, shell `hooks`, …),
-    /// or a string: path of a settings file (relative to `cwd`). With
-    /// `code_mode` the file is read and passed inline with the Code Mode env var.
+    /// or a path relative to `cwd`.
     pub settings: Option<serde_json::Value>,
-    /// Write every stdout line to this JSONL file, for `replay::replay`.
+    /// Record CLI frames with host timestamps on prompt echoes for `replay::replay`.
     pub record: Option<PathBuf>,
     /// Start the CLI with an empty environment plus `env` only. The CLI then
     /// needs at least HOME and PATH (and credentials) passed through `env`.
@@ -403,6 +393,16 @@ pub struct SessionOptions {
     pub bash_default_background_timeout: Option<Duration>,
     /// Extra env vars passed to the subprocess.
     pub env: Vec<(String, String)>,
+}
+
+// Environment, arguments, settings and MCP configuration can contain credentials.
+impl fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionOptions")
+            .field("clear_env", &self.clear_env)
+            .field("control_timeout", &self.control_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SessionOptions {
@@ -428,11 +428,13 @@ impl Default for SessionOptions {
             session_id: None,
             persist_session: true,
             name: None,
-            code_mode: false,
             tool_search: false,
             include_partial: false,
             hooks: HookRegistry::new(),
             can_use_tool: None,
+            dynamic_mcp_permissions: false,
+            #[cfg(target_os = "macos")]
+            track_shell_children: false,
             mcp_servers: vec![],
             allowed_tools: vec![],
             disallowed_tools: vec![],
@@ -480,6 +482,7 @@ pub type EventRx = mpsc::UnboundedReceiver<Arc<InboundMessage>>;
 /// already-closed receivers once stdout is gone.
 #[derive(Default)]
 struct Fanout {
+    code_mode_active: Option<bool>,
     subs: Vec<mpsc::UnboundedSender<Arc<InboundMessage>>>,
     ended: bool,
 }
@@ -508,6 +511,8 @@ pub(crate) struct Transport {
     /// Unix: process group of the CLI and everything it started (Bash
     /// tools, …). Windows: the CLI's pid, root of its process tree.
     pub(crate) pgid: Option<i32>,
+    #[cfg(unix)]
+    pub(crate) marker: Option<crate::process_tree::SessionMarker>,
     /// Windows: a job holding the CLI and every process it starts.
     #[cfg(windows)]
     pub(crate) job: Option<win32job::Job>,
@@ -538,6 +543,12 @@ impl fmt::Debug for WeakSession {
     }
 }
 
+enum ModelSelection {
+    Known(Option<String>),
+    // A cancelled or timed-out update may already have reached the CLI.
+    Unknown,
+}
+
 struct SessionInner {
     /// Current session id; every `system` frame carries it and `/clear`
     /// starts a new one.
@@ -552,9 +563,15 @@ struct SessionInner {
     state: watch::Sender<SessionState>,
     exit: watch::Receiver<Option<ExitInfo>>,
     pgid: Option<i32>,
+    #[cfg(unix)]
+    marker: std::sync::Mutex<Option<crate::process_tree::SessionMarker>>,
     include_partial: bool,
     initialize_response: OnceLock<serde_json::Value>,
     cli_version: OnceLock<String>,
+    model: Mutex<ModelSelection>,
+    mcp_update: Mutex<()>,
+    /// Prompt and runtime tool overrides survive /clear and cannot be pooled.
+    retire: AtomicBool,
     control_timeout: Duration,
     responder: Arc<Responder>,
     /// Prompts sent whose turn has not ended yet.
@@ -584,6 +601,7 @@ struct Responder {
     mcp_servers: Vec<SdkMcpServer>,
     /// Servers set later with `Session::set_mcp_servers`.
     dynamic_mcp_servers: RwLock<Vec<SdkMcpServer>>,
+    dynamic_grants: Option<RwLock<Vec<String>>>,
     /// Running handlers of CLI control requests, by request id, so a
     /// `control_cancel_request` can stop them.
     in_flight: DashMap<String, tokio::task::AbortHandle>,
@@ -606,14 +624,7 @@ impl Session {
     pub async fn spawn_with_settings_delivery(
         opts: SessionOptions, init: Initialize, delivery: SettingsDelivery,
     ) -> Result<Self> {
-        let binary = if opts.code_mode {
-            // Patching an old CLI fails on its anchors; name the real cause.
-            check_binary_version(&opts.binary).await?;
-            crate::code_mode::patched_binary(&opts.binary).await?
-        } else {
-            opts.binary.clone()
-        };
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Command::new(&opts.binary);
         // First, so the variables set below survive it.
         if opts.clear_env {
             cmd.env_clear();
@@ -643,15 +654,14 @@ impl Session {
         if !opts.disallowed_tools.is_empty() {
             cmd.args(["--disallowedTools", &opts.disallowed_tools.join(",")]);
         }
-        let settings = match (&opts.settings, opts.code_mode || delivery == SettingsDelivery::Initialize) {
-            // The Code Mode env var must be merged into the settings object.
+        let settings = match (&opts.settings, delivery == SettingsDelivery::Initialize) {
             (Some(serde_json::Value::String(path)), true) => {
                 Some(read_settings_file(path, opts.cwd.as_deref()).await?)
             }
             (settings, _) => settings.clone(),
         };
         let mut startup_settings = None;
-        match settings_arg(settings, opts.code_mode)? {
+        match settings {
             Some(settings) if delivery == SettingsDelivery::Initialize => {
                 if !settings.is_object() {
                     return Err(SessionError::InitializeSettings("expected a JSON object"));
@@ -676,9 +686,6 @@ impl Session {
         // Desktop or VS Code, whose values the CLI would otherwise inherit
         // and act on. `opts.env` may override it.
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
-        if opts.code_mode {
-            cmd.env("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "1");
-        }
         if opts.tool_search {
             cmd.env("ENABLE_TOOL_SEARCH", "1");
         }
@@ -699,6 +706,8 @@ impl Session {
 
         // Before spawning, so a bad path leaves no process behind.
         let record = open_record(&opts).await?;
+        #[cfg(unix)]
+        let marker = Some(crate::process_tree::SessionMarker::install(&mut cmd, &opts)?);
         let mut child = cmd.spawn()?;
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         #[cfg(windows)]
@@ -725,6 +734,8 @@ impl Session {
             exit,
             stderr_tail,
             pgid,
+            #[cfg(unix)]
+            marker,
             #[cfg(windows)]
             job,
         };
@@ -746,6 +757,8 @@ impl Session {
             exit: exit_fut,
             stderr_tail,
             pgid,
+            #[cfg(unix)]
+            marker,
             #[cfg(windows)]
             job,
         } = transport;
@@ -787,6 +800,7 @@ impl Session {
             on_user_dialog: opts.on_user_dialog.clone(),
             mcp_servers: opts.mcp_servers.iter().map(SdkMcpServer::for_session).collect(),
             dynamic_mcp_servers: RwLock::new(vec![]),
+            dynamic_grants: opts.dynamic_mcp_permissions.then(|| RwLock::new(vec![])),
             in_flight: DashMap::new(),
             session_id: session_id.clone(),
         });
@@ -810,9 +824,14 @@ impl Session {
             state,
             exit: exit_rx,
             pgid,
+            #[cfg(unix)]
+            marker: std::sync::Mutex::new(marker),
             include_partial: opts.include_partial,
             initialize_response: OnceLock::new(),
             cli_version: OnceLock::new(),
+            model: Mutex::new(ModelSelection::Known(opts.model)),
+            mcp_update: Mutex::new(()),
+            retire: AtomicBool::new(false),
             control_timeout: opts.control_timeout,
             responder,
             prompts,
@@ -837,28 +856,19 @@ impl Session {
             session.close().await;
             return Err(SessionError::InitializeSettings("CLI did not confirm settings_applied"));
         }
-        session.check_cli_version().await?;
+        session.read_cli_version().await;
         Ok(session)
     }
 
-    /// Ask the CLI its version and refuse one older than `MIN_CLI_VERSION`.
-    /// A CLI that cannot answer is let through with a warning.
-    async fn check_cli_version(&self) -> Result<()> {
-        let reply = self.control(&serde_json::json!({ "subtype": "get_binary_version" })).await;
-        let version = match reply {
-            Ok(v) => v.get("version").and_then(|v| v.as_str()).map(str::to_owned),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read the Claude Code version");
-                None
-            }
-        };
-        let Some(version) = version else { return Ok(()) };
-        if version_lt(&version, MIN_CLI_VERSION) {
-            self.close().await;
-            return Err(SessionError::UnsupportedCliVersion { found: version, min: MIN_CLI_VERSION });
+    /// A completed handshake determines compatibility. Versions are informational.
+    async fn read_cli_version(&self) {
+        let body = serde_json::json!({ "subtype": "get_binary_version" });
+        let timeout = self.0.control_timeout.min(Duration::from_secs(2));
+        if let Ok(reply) = self.request_with_timeout(&body, timeout).await
+            && let Some(version) = reply["version"].as_str()
+        {
+            let _ = self.0.cli_version.set(version.to_owned());
         }
-        let _ = self.0.cli_version.set(version);
-        Ok(())
     }
 
     /// Spawn with `--resume <previous_id>`; the CLI reloads its own transcript.
@@ -880,7 +890,20 @@ impl Session {
     /// Send a host → CLI control request and wait for its response payload.
     /// `body` must serialize to an object with a `subtype` field.
     pub async fn control<B: serde::Serialize>(&self, body: &B) -> Result<serde_json::Value> {
-        self.request_with_timeout(body, self.0.control_timeout).await
+        let body = serde_json::to_value(body)?;
+        if body["subtype"] == "mcp_set_servers" {
+            let _update = self.0.mcp_update.lock().await;
+            self.0.retire.store(true, Ordering::Release);
+            if let Some(grants) = &self.0.responder.dynamic_grants {
+                grants.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            }
+            return self.request_with_timeout(&body, self.0.control_timeout).await;
+        }
+        if body["subtype"] == "set_model" {
+            let mut selection = self.0.model.lock().await;
+            return self.update_model(&mut selection, &body).await;
+        }
+        self.request_with_timeout(&body, self.0.control_timeout).await
     }
 
     /// Interrupt the running turn; its stream ends with an
@@ -927,20 +950,38 @@ impl Session {
         .map(|_| ())
     }
 
-    /// Replace the custom system prompt without switching model. `model`
-    /// must name the session's current model, or the CLI refuses. CLI
-    /// 2.1.329 can confirm the model only while the session runs the
-    /// account's default model (no `SessionOptions::model`, no `set_model`);
-    /// otherwise use `set_model_and_system_prompt`. The new prompt is sent
-    /// from the next compaction on.
-    /// Source: binary `set_model` schema (`only_if_model_is_current`)
-    pub async fn set_system_prompt(&self, model: &str, system_prompt: &str) -> Result<()> {
-        self.control(&serde_json::json!({
+    /// Replace the system prompt while retaining the model override selected at
+    /// launch or via `set_model`. The same snapshot rules as
+    /// [`Self::set_model_and_system_prompt`] apply. After an ambiguous model
+    /// change, call that method to re-establish the selection explicitly.
+    pub async fn set_system_prompt(&self, system_prompt: &str) -> Result<()> {
+        let mut selection = self.0.model.lock().await;
+        let ModelSelection::Known(model) = &*selection else {
+            return Err(SessionError::ControlError {
+                subtype: "set_model".into(),
+                error: "model selection unknown, use set_model_and_system_prompt".into(),
+            });
+        };
+        let request = serde_json::json!({
             "subtype": "set_model", "model": model, "system_prompt": system_prompt,
-            "only_if_model_is_current": true,
-        }))
-        .await
-        .map(|_| ())
+        });
+        self.update_model(&mut selection, &request).await.map(|_| ())
+    }
+
+    async fn update_model(
+        &self, selection: &mut ModelSelection, request: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if request.get("system_prompt").is_some() {
+            self.0.retire.store(true, Ordering::Release);
+        }
+        let previous = std::mem::replace(selection, ModelSelection::Unknown);
+        let reply = self.request_with_timeout(request, self.0.control_timeout).await;
+        match &reply {
+            Ok(_) => *selection = ModelSelection::Known(request["model"].as_str().map(str::to_owned)),
+            Err(SessionError::ControlError { .. }) => *selection = previous,
+            Err(_) => {}
+        }
+        reply
     }
 
     /// Thinking-token budget for the following turns (older models);
@@ -1055,7 +1096,49 @@ impl Session {
         sdk: Vec<SdkMcpServer>,
         external: serde_json::Map<String, serde_json::Value>,
     ) -> Result<serde_json::Value> {
+        self.set_mcp_servers_with_permissions(sdk, external, vec![]).await
+    }
+
+    /// Replace runtime servers and their approved, fully qualified tool names.
+    /// Enable `SessionOptions::dynamic_mcp_permissions` at startup for nonempty grants.
+    /// No wildcards. The CLI still enforces its policies and explicit user prompts.
+    /// Calling `set_mcp_servers` again clears these grants.
+    pub async fn set_mcp_servers_with_permissions(
+        &self,
+        sdk: Vec<SdkMcpServer>,
+        external: serde_json::Map<String, serde_json::Value>,
+        allowed: Vec<String>,
+    ) -> Result<serde_json::Value> {
+        let responder = &self.0.responder;
         let servers = server_map(&sdk, Some(&external));
+        let invalid = |error: &str| SessionError::ControlError {
+            subtype: "mcp_set_servers".into(), error: error.into(),
+        };
+        if servers.as_object().map_or(0, |m| m.len()) != sdk.len() + external.len()
+            || responder.mcp_servers.iter().any(|s| servers.get(&s.name).is_some())
+        {
+            return Err(invalid("duplicate MCP server name"));
+        }
+        if !allowed.is_empty() && responder.dynamic_grants.is_none() {
+            return Err(invalid("enable dynamic_mcp_permissions when spawning the session"));
+        }
+        let sdk_tools: Vec<_> = sdk.iter().flat_map(SdkMcpServer::qualified_tool_names).collect();
+        for name in &allowed {
+            let external_tool = external.keys().any(|server| {
+                name.strip_prefix(&format!("mcp__{server}__")).is_some_and(|tool| !tool.is_empty())
+            });
+            if name.contains('*') || !(external_tool || sdk_tools.contains(name)) {
+                return Err(invalid("expected an exact tool name on a runtime server"));
+            }
+        }
+        let _update = self.0.mcp_update.lock().await;
+        let set_grants = |new| {
+            responder.dynamic_grants.as_ref().map(|lock| {
+                std::mem::replace(&mut *lock.write().unwrap_or_else(std::sync::PoisonError::into_inner), new)
+            }).unwrap_or_default()
+        };
+        // Revoke before switching, even if a request times out or gets cancelled.
+        let previous_grants = set_grants(vec![]);
         let dynamic = &self.0.responder.dynamic_mcp_servers;
         let write = || dynamic.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (previous, next) = {
@@ -1074,10 +1157,20 @@ impl Session {
             both.extend(current.iter().filter(|c| !next.iter().any(|n| n.name == c.name)).cloned());
             (std::mem::replace(&mut *current, both), next)
         };
-        let reply = self.control(&serde_json::json!({ "subtype": "mcp_set_servers", "servers": servers })).await;
+        let body = serde_json::json!({ "subtype": "mcp_set_servers", "servers": servers });
+        self.0.retire.store(true, Ordering::Release);
+        let reply = self.request_with_timeout(&body, self.0.control_timeout).await;
         match &reply {
-            Ok(_) => *write() = next,
-            Err(SessionError::ControlError { .. }) => *write() = previous,
+            Ok(response) => {
+                *write() = next;
+                if response.get("errors").is_none_or(|e| e.is_null() || e.as_object().is_some_and(|o| o.is_empty())) {
+                    set_grants(allowed);
+                }
+            }
+            Err(SessionError::ControlError { .. }) => {
+                *write() = previous;
+                set_grants(previous_grants);
+            }
             // Unknown whether the CLI switched: both keep answering.
             Err(_) => {}
         }
@@ -1161,11 +1254,15 @@ impl Session {
         .await
     }
 
-    /// Call a tool of an external MCP server directly, without a model turn
-    /// and without a permission check. `tool` is fully qualified
-    /// (`mcp__server__tool`). In-process servers are refused: call their
-    /// Rust functions directly. Source: binary `mcp_call` schema
+    /// Call `mcp__server__tool` directly without a model turn. In-process
+    /// tools return their MCP result unchanged. For those tools,
+    /// `check_permissions` requires approval by the host's `can_use_tool`
+    /// callback because CLI hooks cannot apply to a direct Rust call.
     pub async fn mcp_call(&self, tool: &str, arguments: serde_json::Value, opts: McpCall) -> Result<serde_json::Value> {
+        if let Some((server, name)) = self.0.responder.sdk_tool(tool) {
+            let params = serde_json::json!({ "name": name, "arguments": arguments });
+            return self.local_mcp(server, "tools/call", params, opts).await;
+        }
         let mut body = serde_json::json!({ "subtype": "mcp_call", "tool": tool, "arguments": arguments });
         if let Some(t) = opts.timeout {
             body["timeout_ms"] = serde_json::json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
@@ -1182,9 +1279,54 @@ impl Session {
         self.control(&body).await
     }
 
-    /// Read a `ui://` resource from a connected external MCP server.
+    async fn local_mcp(
+        &self, server: SdkMcpServer, method: &str, mut params: serde_json::Value, opts: McpCall,
+    ) -> Result<serde_json::Value> {
+        let fail = |error: &str| SessionError::ControlError { subtype: method.into(), error: error.into() };
+        let timeout = opts.timeout.or(server.timeout).unwrap_or(self.0.control_timeout);
+        let mut state = self.watch_state();
+        let run = async {
+            if opts.check_permissions {
+                let handler = self.0.responder.can_use_tool.as_ref().ok_or_else(|| fail("no host permission handler"))?;
+                let name = params["name"].as_str().unwrap_or_default();
+                let request = serde_json::from_value(serde_json::json!({
+                    "tool_name": format!("mcp__{}__{name}", server.name),
+                    "input": params["arguments"], "mcp_server": { "name": server.name, "source": "sdk" }
+                }))?;
+                match (handler.0)(request).await {
+                    ToolDecision::Allow { updated_input: Some(input), .. } => params["arguments"] = input,
+                    ToolDecision::Allow { .. } => {}
+                    ToolDecision::Deny { message, .. } => return Err(fail(&message)),
+                }
+            }
+            let rpc = serde_json::json!({
+                "jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": method, "params": params,
+            });
+            let mut response = server.handle_in_session(&rpc, self.session_id(), None).await;
+            if let Some(error) = response["error"]["message"].as_str() {
+                return Err(fail(error));
+            }
+            let result = response["result"].take();
+            if result["isError"] == true && !opts.soft_error_result {
+                return Err(fail(result["content"][0]["text"].as_str().unwrap_or("MCP tool failed")));
+            }
+            Ok(result)
+        };
+        tokio::select! {
+            biased;
+            _ = state.wait_for(|s| *s != SessionState::Running) => Err(SessionError::Closed),
+            reply = tokio::time::timeout(timeout, run) =>
+                reply.map_err(|_| SessionError::ControlTimeout(method.into()))?,
+        }
+    }
+
+    /// Read an in-process resource or a connected external server's `ui://` resource.
     /// Source: binary `mcp_read_resource` schema
     pub async fn mcp_read_resource(&self, server: &str, uri: &str) -> Result<serde_json::Value> {
+        if let Some(server) = self.0.responder.sdk_server(server) {
+            let params = serde_json::json!({ "uri": uri });
+            return self.local_mcp(server, "resources/read", params, McpCall::default()).await;
+        }
         self.control(&serde_json::json!({ "subtype": "mcp_read_resource", "serverName": server, "uri": uri }))
             .await
     }
@@ -1258,6 +1400,13 @@ impl Session {
         self.0.pgid.and_then(|p| u32::try_from(p).ok())
     }
 
+    /// Whether the latest system init frame advertised REPL or Eval.
+    /// Returns `None` before the first such frame.
+    #[must_use]
+    pub fn code_mode_active(&self) -> Option<bool> {
+        lock(&self.0.fanout).code_mode_active
+    }
+
     /// The CLI's version, read when the session started.
     pub fn cli_version(&self) -> Option<&str> {
         self.0.cli_version.get().map(String::as_str)
@@ -1298,6 +1447,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn can_reuse(&self) -> bool {
+        self.is_alive() && !self.0.retire.load(Ordering::Acquire)
+    }
+
     /// The permission mode the session started in: `--permission-mode`,
     /// else the settings' `permissions.defaultMode`.
     pub(crate) fn launch_permission_mode(&self) -> Option<PermissionMode> {
@@ -1320,8 +1473,8 @@ impl Session {
 
     /// Send a prompt and count it as in flight until its turn ends. Counted
     /// before the write, so a fast `result` cannot arrive first.
-    pub(crate) async fn send_prompt(&self, message: &crate::protocol::UserMessage) -> Result<()> {
-        self.0.prompts.add(&message.uuid);
+    pub async fn send_prompt(&self, message: &crate::protocol::UserMessage) -> Result<()> {
+        self.0.prompts.add(message);
         // Uncounts on error and when the caller drops this future before
         // the prompt is queued (a dropped channel send sends nothing).
         let mut counted = UnsentPrompt(Some((&self.0.prompts, &message.uuid)));
@@ -1375,8 +1528,8 @@ impl Session {
     /// End the session: close stdin and give the CLI 5 s to exit, then
     /// SIGTERM, then SIGKILL its process group. Hooks and Bash tools still
     /// running (the CLI starts each in a process group of its own) end with
-    /// it: SIGTERM, then SIGKILL after 2 s. A process a hook or tool detached
-    /// that outlived it (`(cmd &)`, `nohup cmd &`) is out of reach. On
+    /// it. On Unix a per-launch marker also identifies orphaned children
+    /// when their inherited environment remains readable. On
     /// Windows the CLI and everything it started end with its job object.
     /// Completes even if this future is dropped; requests made after it fail
     /// with `SessionError::Closed`.
@@ -1423,7 +1576,8 @@ impl Session {
         #[cfg(unix)]
         {
             groups.extend(pgid);
-            blocking(move || end_groups(&groups)).await;
+            let marker = lock(&self.0.marker).take();
+            blocking(move || end_groups(&groups, marker.as_ref())).await;
         }
         // The job holds the CLI, if still running, and what it left running.
         #[cfg(windows)]
@@ -1463,14 +1617,14 @@ impl Session {
 
     // ── internals ────────────────────────────────────────────────────────────
 
-    async fn request_with_timeout<B: serde::Serialize>(
+    async fn request_with_timeout(
         &self,
-        body: &B,
+        body: &serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
         let n = self.0.next_request_id.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("req_{n}_{}", std::process::id());
-        let subtype = serde_json::to_value(body)?
+        let subtype = body
             .get("subtype")
             .and_then(|s| s.as_str())
             .unwrap_or("?")
@@ -1559,6 +1713,10 @@ impl Drop for SessionInner {
             for &g in &groups {
                 let _ = killpg(nix::unistd::Pid::from_raw(g), Signal::SIGTERM);
             }
+            let marker = lock(&self.marker).take();
+            if let Some(marker) = &marker {
+                marker.signal_orphans(Signal::SIGTERM);
+            }
             let exit = self.exit.clone();
             let cleanup = move || {
                 if running {
@@ -1570,7 +1728,7 @@ impl Drop for SessionInner {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
-                end_groups(&groups);
+                end_groups(&groups, marker.as_ref());
             };
             if let Err(e) = std::thread::Builder::new().name("claude-session-cleanup".into()).spawn(cleanup) {
                 tracing::warn!(error = %e, "could not start the session cleanup thread");
@@ -1603,15 +1761,24 @@ impl Drop for UnsentPrompt<'_> {
 
 /// Prompts sent with `Agent` whose turn has not ended, oldest first.
 #[derive(Default)]
-struct PromptsInFlight(std::sync::Mutex<Vec<String>>);
+struct PromptsInFlight(std::sync::Mutex<Vec<PendingPrompt>>);
+
+struct PendingPrompt {
+    uuid: String,
+    timestamp: Option<String>,
+}
 
 impl PromptsInFlight {
-    fn add(&self, uuid: &str) {
-        lock(&self.0).push(uuid.to_owned());
+    fn add(&self, message: &crate::protocol::UserMessage) {
+        lock(&self.0).push(PendingPrompt { uuid: message.uuid.clone(), timestamp: message.timestamp.clone() });
+    }
+
+    fn timestamp(&self, uuid: &str) -> Option<String> {
+        lock(&self.0).iter().find(|p| p.uuid.eq_ignore_ascii_case(uuid))?.timestamp.clone()
     }
 
     fn remove(&self, uuid: &str) {
-        lock(&self.0).retain(|u| !u.eq_ignore_ascii_case(uuid));
+        lock(&self.0).retain(|p| !p.uuid.eq_ignore_ascii_case(uuid));
     }
 
     /// A turn ended with `result`. It names the prompts it answered (several
@@ -1620,7 +1787,7 @@ impl PromptsInFlight {
     fn end_turn(&self, result: &ResultMessage) {
         let mut prompts = lock(&self.0);
         if !result.user_message_uuids.is_empty() {
-            prompts.retain(|u| !result.answers(u));
+            prompts.retain(|p| !result.answers(&p.uuid));
         } else if result.origin.is_none() && !prompts.is_empty() {
             prompts.remove(0);
         }
@@ -1663,7 +1830,7 @@ fn tool_groups(pgid: Option<i32>) -> Vec<i32> {
 /// group or, once it is empty, nobody (barring a pid wrap-around to that
 /// exact id within the grace period).
 #[cfg(unix)]
-fn end_groups(groups: &[i32]) {
+fn end_groups(groups: &[i32], marker: Option<&crate::process_tree::SessionMarker>) {
     use nix::sys::signal::{killpg, Signal};
     let pid = nix::unistd::Pid::from_raw;
     for &group in groups {
@@ -1672,31 +1839,22 @@ fn end_groups(groups: &[i32]) {
     let still_there = |groups: &[i32]| -> Vec<i32> {
         groups.iter().copied().filter(|&g| killpg(pid(g), None).is_ok()).collect()
     };
+    let mut orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
     let deadline = std::time::Instant::now() + GROUP_GRACE;
     let mut left = still_there(groups);
-    while !left.is_empty() && std::time::Instant::now() < deadline {
+    while (orphan || !left.is_empty()) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
         left = still_there(&left);
+        if orphan {
+            orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
+        }
     }
     for group in left {
         let _ = killpg(pid(group), Signal::SIGKILL);
     }
-}
-
-/// Refuse a CLI older than `MIN_CLI_VERSION` from its `--version` output.
-/// A CLI that cannot answer is let through; the handshake checks again.
-async fn check_binary_version(binary: &std::path::Path) -> Result<()> {
-    let run = Command::new(binary).arg("--version").kill_on_drop(true).output();
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(30), run).await else {
-        return Ok(());
-    };
-    // "2.1.329 (Claude Code)"
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let found = stdout.split_whitespace().next().unwrap_or_default().to_owned();
-    if out.status.success() && !found.is_empty() && version_lt(&found, MIN_CLI_VERSION) {
-        return Err(SessionError::UnsupportedCliVersion { found, min: MIN_CLI_VERSION });
+    if let Some(marker) = marker {
+        marker.signal_orphans(Signal::SIGKILL);
     }
-    Ok(())
 }
 
 /// Feed every stderr line to `on_stderr` and keep the last ones in `tail`.
@@ -1778,7 +1936,7 @@ fn cli_args(opts: &SessionOptions) -> Vec<String> {
     flag("--betas", (!opts.betas.is_empty()).then(|| opts.betas.join(",")));
     flag("--debug-file", opts.debug_file.as_ref().map(|p| p.display().to_string()));
     flag("--setting-sources", opts.setting_sources.as_ref().map(|s| s.join(",")));
-    flag("--permission-prompt-tool", opts.can_use_tool.as_ref().map(|_| "stdio".into()));
+    flag("--permission-prompt-tool", (opts.can_use_tool.is_some() || opts.dynamic_mcp_permissions).then(|| "stdio".into()));
     flag(
         "--mcp-config",
         (!opts.mcp_servers.is_empty())
@@ -1832,16 +1990,6 @@ fn cli_args(opts: &SessionOptions) -> Vec<String> {
     args
 }
 
-/// `a < b` for dotted versions; a non-numeric suffix ("2.1.329-beta") is ignored.
-fn version_lt(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split(['.', '-', ' '])
-            .map_while(|part| part.parse().ok())
-            .collect()
-    };
-    parse(a) < parse(b)
-}
-
 /// The prompt a `command_lifecycle` "cancelled" frame withdraws: it was
 /// dropped from the queue before it ran, so no `result` will come for it.
 pub(crate) fn cancelled_prompt(frame: &serde_json::Value) -> Option<&str> {
@@ -1867,22 +2015,6 @@ async fn read_settings_file(path: &str, cwd: Option<&std::path::Path>) -> Result
         None => PathBuf::from(path),
     };
     Ok(serde_json::from_slice(&tokio::fs::read(path).await?)?)
-}
-
-/// `--settings` value: the caller's settings, plus the Code Mode env var,
-/// which the CLI honours only when it comes from settings, not the shell.
-fn settings_arg(settings: Option<serde_json::Value>, code_mode: bool) -> Result<Option<serde_json::Value>> {
-    if !code_mode {
-        return Ok(settings);
-    }
-    let mut settings = settings.unwrap_or_else(|| serde_json::json!({}));
-    let env = settings
-        .as_object_mut()
-        .map(|obj| obj.entry("env").or_insert_with(|| serde_json::json!({})))
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or(crate::code_mode::CodeModeError::Settings)?;
-    env.insert("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(), "1".into());
-    Ok(Some(settings))
 }
 
 fn with_subtype(mut body: serde_json::Value, subtype: &str) -> serde_json::Value {
@@ -1979,6 +2111,19 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
         if line.trim().is_empty() {
             continue;
         }
+        let mut frame = parse_frame(&line);
+        let mut line = line;
+        if let InboundMessage::User(user) = &mut frame
+            && let Some(timestamp) = user.uuid.as_deref().and_then(|id| prompts.timestamp(id))
+        {
+            if record.is_some()
+                && let Ok(mut raw) = serde_json::from_str::<serde_json::Value>(&line)
+            {
+                raw["client_timestamp"] = timestamp.clone().into();
+                line = raw.to_string();
+            }
+            user.client_timestamp = Some(timestamp);
+        }
         if let Some(file) = record.as_mut() {
             // Flush once a burst is drained, not per line: a slow disk must
             // not hold up stdout, and the file stays current while idle.
@@ -1991,7 +2136,7 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                 record = None;
             }
         }
-        match parse_frame(&line) {
+        match frame {
             InboundMessage::ControlResponse(r) => {
                 if let Some((_, tx)) = cleanup.pending.remove(&r.response.request_id) {
                     let _ = tx.send(r.response);
@@ -2040,6 +2185,9 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                     _ => {}
                 }
                 if let InboundMessage::System(ref s) = other {
+                    if s.subtype == "init" {
+                        lock(&fanout).code_mode_active = Some(s.code_mode_active());
+                    }
                     let mut id = session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if id.as_deref() != Some(s.session_id.as_str()) {
                         *id = Some(s.session_id.clone());
@@ -2144,15 +2292,36 @@ fn parse_frame(line: &str) -> InboundMessage {
 type McpTarget = (SdkMcpServer, Option<CallRegistration>);
 
 impl Responder {
+    fn sdk_server(&self, name: &str) -> Option<SdkMcpServer> {
+        let dynamic = self.dynamic_mcp_servers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mcp_servers.iter().chain(dynamic.iter()).find(|s| s.name == name).cloned()
+    }
+
+    fn sdk_tool<'a>(&self, qualified: &'a str) -> Option<(SdkMcpServer, &'a str)> {
+        let qualified = qualified.strip_prefix("mcp__")?;
+        let dynamic = self.dynamic_mcp_servers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mcp_servers.iter().chain(dynamic.iter()).filter_map(|server| {
+            let name = qualified.strip_prefix(&server.name)?.strip_prefix("__")?;
+            Some((server, name))
+        }).max_by_key(|(server, _)| server.name.len()).map(|(server, name)| (server.clone(), name))
+    }
+
+    fn granted(&self, request: &CanUseToolRequest) -> bool {
+        let Some(grants) = &self.dynamic_grants else { return false };
+        request.matched_ask_rule.is_none() && request.blocked_path.is_none()
+            && request.requires_user_interaction != Some(true)
+            && request.default_to_no != Some(true) && request.classifier_approvable != Some(false)
+            && request.suppress_always_allow_rule != Some(true) && !request.auto_mode_unchecked()
+            && request.decision_reason_type.as_deref().is_none_or(|reason| reason == "default")
+            && grants.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&request.tool_name)
+    }
+
     /// The server an `mcp_message` request is for, with its `tools/call`
     /// registered for cancellation; `None` for any other request or an
     /// unknown server.
     fn mcp_target(&self, req: &ControlRequest) -> Option<McpTarget> {
         let ControlRequestBody::McpMessage(m) = &req.request else { return None };
-        let server = self.mcp_servers.iter().find(|s| s.name == m.server_name).cloned().or_else(|| {
-            let dynamic = self.dynamic_mcp_servers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            dynamic.iter().find(|s| s.name == m.server_name).cloned()
-        })?;
+        let server = self.sdk_server(&m.server_name)?;
         let registration = server.register_call(&m.message);
         Some((server, registration))
     }
@@ -2198,6 +2367,9 @@ impl Responder {
                         Err(e) => ControlResponse::error(&req.request_id, e.to_string()),
                     }
                 }
+                None if self.granted(&cut) => ControlResponse::success(&req.request_id, serde_json::json!({
+                    "behavior": "allow", "updatedInput": cut.input,
+                })),
                 None => ControlResponse::error(&req.request_id, "no can_use_tool handler"),
             },
             ControlRequestBody::McpMessage(m) => {

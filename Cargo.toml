@@ -41,7 +41,6 @@ claude-code-agent-macros      = { version = "=0.12.0", path = "claude-code-agent
 tokio-stream = "0.1.19"
 async-stream = "0.3.6"
 uuid = { version = "1", features = ["v4"] }
-regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-perl"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = ["signal", "user"] }

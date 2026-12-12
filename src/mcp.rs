@@ -189,7 +189,7 @@ impl SdkTool {
 }
 
 /// A named group of SDK tools, served in-process.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SdkMcpServer {
     /// Server name; tools are exposed as `mcp__<name>__<tool>`.
     pub name: String,
@@ -199,6 +199,7 @@ pub struct SdkMcpServer {
     /// `None` = the CLI's `MCP_TOOL_TIMEOUT` or its default.
     pub timeout: Option<Duration>,
     tools: Vec<SdkTool>,
+    resources: std::collections::BTreeMap<String, (String, Arc<str>)>,
     /// Running `tools/call`s by JSON-RPC id; firing one cancels the call.
     /// One map per session (`for_session`): every CLI numbers its requests
     /// from 0, so ids from two sessions collide.
@@ -228,6 +229,12 @@ impl Drop for CallRegistration {
     }
 }
 
+impl fmt::Debug for SdkMcpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SdkMcpServer").field("name", &self.name).field("tools", &self.tools).finish_non_exhaustive()
+    }
+}
+
 impl SdkMcpServer {
     /// An empty server named `name`.
     pub fn new(name: impl Into<String>) -> Self {
@@ -236,6 +243,7 @@ impl SdkMcpServer {
             version: "1.0.0".into(),
             timeout: None,
             tools: vec![],
+            resources: Default::default(),
             in_flight: Arc::new(InFlight::new()),
         }
     }
@@ -244,6 +252,14 @@ impl SdkMcpServer {
     #[must_use]
     pub fn tool(mut self, tool: SdkTool) -> Self {
         self.tools.push(tool);
+        self
+    }
+
+    /// Publish a text resource for MCP clients and direct host reads.
+    /// Registering the same URI again replaces its contents.
+    #[must_use]
+    pub fn resource(mut self, uri: impl Into<String>, mime: impl Into<String>, text: impl Into<Arc<str>>) -> Self {
+        self.resources.insert(uri.into(), (mime.into(), text.into()));
         self
     }
 
@@ -315,11 +331,33 @@ impl SdkMcpServer {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params");
         match method {
-            "initialize" => rpc_result(id, json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": self.name, "version": self.version },
-            })),
+            "initialize" => {
+                let mut capabilities = json!({ "tools": {} });
+                if !self.resources.is_empty() {
+                    capabilities["resources"] = json!({});
+                }
+                rpc_result(id, json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": capabilities,
+                    "serverInfo": { "name": self.name, "version": self.version },
+                }))
+            }
+            "resources/list" => {
+                let resources: Vec<_> = self.resources.iter().map(|(uri, (mime, _))| {
+                    json!({ "uri": uri, "name": uri, "mimeType": mime })
+                }).collect();
+                rpc_result(id, json!({ "resources": resources }))
+            }
+            "resources/templates/list" => rpc_result(id, json!({ "resourceTemplates": [] })),
+            "resources/read" => {
+                let uri = params.and_then(|p| p["uri"].as_str()).unwrap_or_default();
+                match self.resources.get(uri) {
+                    Some((mime, text)) => rpc_result(id, json!({
+                        "contents": [{ "uri": uri, "mimeType": mime, "text": text.as_ref() }]
+                    })),
+                    None => rpc_error(id, -32002, "Resource not found"),
+                }
+            }
             "ping" => rpc_result(id, json!({})),
             "notifications/cancelled" => {
                 let request_id = params.and_then(|p| p.get("requestId")).map(Value::to_string);
@@ -412,4 +450,24 @@ fn rpc_reply(id: Value, key: &str, payload: Value) -> Value {
     reply.insert("id".into(), id);
     reply.insert(key.into(), payload);
     Value::Object(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resource_discovery_and_read_agree() {
+        let init = json!({"id":1,"method":"initialize"});
+        let server = SdkMcpServer::new("docs");
+        assert!(server.handle(&init).await["result"]["capabilities"]["resources"].is_null());
+        let server = server.resource("ui://docs", "text/plain", "original")
+            .resource("ui://docs", "text/html", "private content");
+        assert!(!format!("{server:?}").contains("private content"));
+        assert_eq!(server.handle(&init).await["result"]["capabilities"]["resources"], json!({}));
+        let list = server.handle(&json!({"id":2,"method":"resources/list"})).await;
+        assert_eq!(list["result"]["resources"], json!([{"uri":"ui://docs","name":"ui://docs","mimeType":"text/html"}]));
+        let read = server.handle(&json!({"id":3,"method":"resources/read","params":{"uri":"ui://docs"}})).await;
+        assert_eq!(read["result"]["contents"][0]["text"], "private content");
+    }
 }

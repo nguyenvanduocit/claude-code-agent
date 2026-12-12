@@ -153,7 +153,7 @@ impl SessionPool {
                 idle.iter().rposition(|i| can_take(&i.session, &options)).map(|i| idle.remove(i))
             };
             let Some(Idle { session, used }) = next else { break };
-            if !session.is_alive() {
+            if !session.can_reuse() {
                 continue;
             }
             // An unused session already runs the pool's settings.

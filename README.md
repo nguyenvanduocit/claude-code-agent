@@ -9,7 +9,9 @@ A Rust SDK for applications that supervise Claude Code. Keep a CLI session alive
 - **Measure processes.** Sample CPU, resident memory, I/O and supported network counters by PID. A subagent can share the CLI’s process, so a PID can cover several tasks. [Platform coverage](#observing-sessions-and-their-processes)
 - **Reproduce failures.** Record JSONL sessions and replay turns locally. The test suite exercises hung CLIs, merged prompts, cancellation, inherited stdout and child-process cleanup. Live tests exercised hook denial, interrupts and loopback network accounting with Claude Code 2.1.341 and 2.1.345 on macOS. [Tests](https://github.com/nguyenvanduocit/claude-code-agent/tree/main/tests)
 
-You need the Claude Code CLI 2.1.329 or newer, installed and logged in. `Session::spawn` refuses an older version.
+Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launches the selected executable unchanged. A successful stream-JSON handshake opens the session. `session.cli_version()` reports the version for diagnostics.
+
+The API changes below are on `main` and postdate 0.12.0. To try them from Cargo, use `claude-code-agent = { git = "https://github.com/nguyenvanduocit/claude-code-agent", branch = "main" }`.
 
 ## Install
 
@@ -50,7 +52,24 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-`close()` ends the `claude` process and everything it started.
+`close()` waits for CLI shutdown and process cleanup. See [process supervision](#observing-sessions-and-their-processes).
+
+## Signing in
+
+Run `cargo run --example login` from a terminal or use the same options for sign-in and session startup.
+
+```rust
+use claude_code_agent::{Initialize, LoginMethod, Session, SessionOptions};
+
+let options = SessionOptions::default();
+let auth = options.auth();
+if !auth.logged_in().await? {
+    auth.login(LoginMethod::Default).await?;
+}
+let session = Session::spawn(options, Initialize::default()).await?;
+```
+
+`LoginMethod` also supports `ClaudeAi`, `Console` and `Sso`. The [CLI auth commands](https://code.claude.com/docs/en/cli-reference) handle the browser and credential storage. Status exposes only a boolean. Call `auth.logout().await?` explicitly to sign out of the selected profile, which may be shared by other sessions.
 
 ## Choosing the model and limits
 
@@ -70,6 +89,8 @@ Set these in `SessionOptions` before spawning:
 | `extra_args` | Any other `claude` flag |
 
 Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`.
+
+`session.set_system_prompt("Be concise").await?` retains the model selected at launch or by the latest acknowledged model change. Set `Initialize::system_prompt_snapshot` to `Some(false)` to apply changes on the next turn. Otherwise the CLI can retain its prompt snapshot until compaction. To change both values together, or recover after an interrupted model change, use `set_model_and_system_prompt`.
 
 ## Delivering startup settings
 
@@ -118,6 +139,10 @@ On both `ResultMessage` and `TurnResult`, `five_hour_line_reached()` identifies 
 To get the answer as JSON, set `Initialize::json_schema`. The value arrives in `TurnResult::structured_output` (see `examples/structured_output.rs`).
 
 Claude sometimes starts a new turn by itself, for example when a background command finishes. `agent.watch()` streams every turn, including those (see `examples/watch.rs`).
+
+### Message timestamps
+
+Pass `UserMessage::text("hello").with_timestamp("2026-11-20T07:03:32Z")` to `Agent::prompt_message`, `Session::send_prompt` or `Session::append`. On the matching `InboundMessage::User`, `created_at()` prefers the host time and falls back to the CLI time. JSONL recordings and replay preserve both `client_timestamp` and `timestamp`. The CLI manages the timestamps in its own transcript.
 
 ## Stopping a prompt
 
@@ -277,6 +302,8 @@ Staging copies regular files into a temporary directory and skips `.git`, `targe
 
 ## Observing sessions and their processes
 
+Prefer `session.close().await` to wait for cleanup. Dropping the last handle also starts shutdown. Windows uses a job object. Unix signals tool process groups and checks newly orphaned processes for the session’s unique inherited marker. On macOS set `SessionOptions::track_shell_children` to `true` to track system commands such as `nohup /bin/sleep` even when macOS hides their environment. This option reserves [CLAUDE_CODE_SHELL_PREFIX](https://code.claude.com/docs/en/env-vars) and descriptor 9 for the session. Processes that discard all ownership markers can escape cleanup. For strict containment, run the CLI in a supervisor or container that owns the entire process tree.
+
 `session.watch_state()` returns a Tokio watch receiver with `Running`, `Closing`, or `Exited { code }`. It retains the latest state for late subscribers. `session.watch_tasks()` streams Claude's task starts, progress, updates and terminal notifications, including between turns. Use `(session_id, task_id, run_id)` to distinguish executions of a resumed task. A start frame can supply `parent_task_id` for nested work. Pass the Claude task ID to `stop_task()` or `task_output()`.
 
 `session.watch_children(interval)` reports when an OS descendant first appears, changes scheduling state, or disappears from the sampled tree. Short-lived and reparented children may escape observation. Claude can run multiple subagents inside one PID.
@@ -332,7 +359,22 @@ let opts = SessionOptions {
 
 Claude sees the tool as `mcp__files__search_files`. The doc comment becomes its description, and the arguments are read from the call with serde. An `Err` is shown to Claude as a failed call. Your tools are allowed to run without asking.
 
-Other MCP servers (stdio, HTTP or SSE) go in `Initialize::mcp_servers`. Add or change servers mid-session with `session.set_mcp_servers(...)`.
+Other MCP servers (stdio, HTTP or SSE) go in `Initialize::mcp_servers`. Replace runtime servers with `session.set_mcp_servers(...)`. To approve specific tools at registration, enable `SessionOptions::dynamic_mcp_permissions` and pass exact names.
+
+```rust
+let server = SdkMcpServer::new("docs")
+    .resource("ui://docs/help", "text/plain", "Welcome")
+    .tool(search_files_tool());
+session.set_mcp_servers_with_permissions(
+    vec![server], Default::default(), vec!["mcp__docs__search_files".into()],
+).await?;
+let result = session.mcp_call(
+    "mcp__docs__search_files", serde_json::json!({"pattern": "src/*.rs", "max_results": 3}), Default::default(),
+).await?;
+let help = session.mcp_read_resource("docs", "ui://docs/help").await?;
+```
+
+Each replacement revokes the previous list. An explicit `can_use_tool` handler takes precedence. CLI denials and prompts requiring human interaction still apply. Direct host calls work with in-process and external servers without starting a turn. For a direct in-process call, `McpCall::check_permissions` requires a host handler and honors its input edits. External calls use the CLI’s permission path.
 
 ## Questions from the CLI
 
@@ -383,7 +425,7 @@ let mut stream = Agent::new(session.session.clone()).prompt("task one").await?;
 let fast = pool.acquire_with(Checkout { model: Some("haiku".into()), ..Default::default() }).await?;
 ```
 
-Dropping a pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
+A session with a custom prompt or runtime MCP changes is retired before the next checkout. Dropping a reusable pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
 
 ## Testing without the CLI
 
@@ -401,19 +443,13 @@ let session = claude_code_agent::replay::replay("hi.jsonl", SessionOptions::defa
 - **Images and documents:** send them as prompt content with `UserMessage::blocks`.
 - **Tracing:** spans `claude.turn`, `claude.hook` and `claude.tool` work with any `tracing` subscriber.
 - **CLI output:** `on_stderr` receives every line the CLI writes to stderr.
-- **Code Mode:** `code_mode: true` gives Claude a `REPL` tool where it writes JavaScript that calls its tools. Anthropic doesn't support this; the CLI only allows it interactively, so the SDK runs a patched copy of the CLI (built on first use, cached in `~/.cache/claude-code-agent/`). Your installed `claude` is not changed. See `DESIGN.md`.
+- **Code Mode.** `session.code_mode_active()` reports whether the latest turn advertises `REPL` or `Eval`. It returns `None` until a system init frame arrives. The SDK uses native tools when available and leaves CLI feature selection intact.
 
-Runnable programs for each feature are in `examples/`.
+Runnable programs are in `examples/`. Run `cargo test --test integration_test native_session_controls -- --ignored` to exercise an installed CLI against a local model fixture without an account.
 
-## Limitations
+## Migration from 0.12.0
 
-- A Claude Code update can break Code Mode until the SDK is updated; spawning then fails with a `CodeModeError` (`AnchorCount`, `PatternInvalid` or `ReplacementTooShort`). A CLI older than the SDK supports fails with `SessionError::UnsupportedCliVersion` instead.
-- `close()` and dropping a session end the CLI, its hooks and its Bash tools. A process a hook or tool detached that outlived it (`(cmd &)`, `nohup cmd &`) is out of reach.
-- Tools from servers added with `set_mcp_servers` still need permission (`permission_mode` or `can_use_tool`).
-- `session.mcp_call` and `mcp_read_resource` work only with external MCP servers.
-- `set_system_prompt` works only on your account's default model; use `set_model_and_system_prompt` otherwise.
-- `UserMessage::with_timestamp` is ignored by Claude Code 2.1.329.
-- The SDK doesn't handle login; the CLI uses its own.
+Remove the `code_mode` option and any binary patch or version error handling. Use `session.code_mode_active()` for detection and handle unsupported controls where they are called. Replace `set_system_prompt(model, prompt)` with `set_system_prompt(prompt)`.
 
 ## Development
 
@@ -436,7 +472,7 @@ To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. For 
 
 MIT
 
-The [daily compatibility workflow](https://github.com/nguyenvanduocit/claude-code-agent/actions/workflows/upstream.yml) checks npm’s stable Claude Code release at 02:23 UTC. For a new CLI version or repository revision, it extracts the native Bun package, checks flags, hook names, control requests and user-message fields against Rust, and runs the live Rust callback test against a localhost API fixture. GitHub Issues records review candidates and incomplete scans. The run summary includes the extraction counts and parity results. Only the report is uploaded.
+The [daily compatibility workflow](https://github.com/nguyenvanduocit/claude-code-agent/actions/workflows/upstream.yml) checks npm’s stable Claude Code release at 02:23 UTC. For a new CLI version or repository revision, it extracts the native Bun package, checks flags, hook names, control requests and user-message fields against Rust, and tests hooks and session controls against a localhost API fixture. GitHub Issues records review candidates and incomplete scans. The run summary includes the extraction counts and parity results. Only the report is uploaded.
 
 To audit an exact release locally on macOS or Linux with Python 3, zstd, npm and Rust installed, run:
 

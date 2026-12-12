@@ -1,7 +1,7 @@
 //! Deterministic record/replay — run the SDK without a CLI process or API cost.
 //!
-//! Record: `SessionOptions::record = Some(path)` writes every stdout line of a
-//! live session to a JSONL file.
+//! Record: `SessionOptions::record = Some(path)` writes live CLI frames to a JSONL
+//! file, annotating matching prompt echoes with host timestamps.
 //! Replay: `replay::replay(path, opts)` returns a `Session` backed by an
 //! in-memory fake CLI that answers `initialize` with the recorded response and
 //! plays back one recorded turn per user message.
@@ -91,6 +91,8 @@ pub(crate) async fn connect_recording(recording: Recording, opts: SessionOptions
             exit,
             stderr_tail,
             pgid: None,
+            #[cfg(unix)]
+            marker: None,
             #[cfg(windows)]
             job: None,
         };

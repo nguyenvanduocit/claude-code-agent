@@ -31,10 +31,19 @@ const WHO: &str = "CLAUDE_SDK_TEST_WHO";
 const ORIGINAL_UUID: &str = "00000000-0000-4000-8000-000000000001";
 const REPLACEMENT_UUID: &str = "00000000-0000-4000-8000-000000000002";
 
+#[path = "fixtures/extensions.rs"]
+mod extensions;
+
 fn main() {
     match std::env::var(ROLE).as_deref() {
         #[cfg(feature = "runtime")]
         Ok("runtime_cli") => runtime_cli(),
+        #[cfg(unix)]
+        Ok("orphan") => extensions::orphan(),
+        #[cfg(unix)]
+        Ok("orphan_parent") => extensions::orphan_parent(),
+        Ok("auth") => extensions::auth(),
+        Ok("controls") => extensions::controls(),
         Ok("settings_cli") => settings_cli(),
         Ok("cli") => tree_cli(true),
         Ok("eof_cli") => tree_cli(false),
@@ -51,6 +60,9 @@ fn main() {
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
         _ => {
             let rt = tokio::runtime::Runtime::new().unwrap();
+            #[cfg(unix)]
+            rt.block_on(extensions::check_orphans());
+            rt.block_on(extensions::checks());
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
             #[cfg(feature = "runtime")]
@@ -82,7 +94,7 @@ fn answer(line: &str) {
         return;
     }
     let payload = match msg["request"]["subtype"].as_str() {
-        Some("get_binary_version") => serde_json::json!({ "version": claude_code_agent::session::MIN_CLI_VERSION }),
+        Some("get_binary_version") => serde_json::json!({ "version": "2.1.300" }),
         _ => serde_json::json!({}),
     };
     emit(&serde_json::json!({
