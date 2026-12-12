@@ -1976,7 +1976,7 @@ fn end_groups(groups: &[i32], marker: Option<&crate::process_tree::SessionMarker
         polls += 1;
         // Finding orphans reads the whole process table: less often than
         // the (cheap) group checks.
-        if orphan && polls % 5 == 0 {
+        if orphan && polls.is_multiple_of(5) {
             orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
         }
     }
