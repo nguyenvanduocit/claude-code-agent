@@ -6,9 +6,16 @@
 //! in-memory fake CLI that answers `initialize` with the recorded response and
 //! plays back one recorded turn per user message.
 //!
-//! Control requests the CLI made during recording (hooks, `can_use_tool`,
-//! `mcp_message`) are not replayed: their answers came from host code, which a
-//! replay does not re-run.
+//! By default the control requests the CLI made during recording (hooks,
+//! `can_use_tool`, `mcp_message`) are not replayed: their answers came from
+//! host code, which such a replay does not re-run. [`replay_with`] and
+//! [`ReplayOptions::controls`] send them to the host again, in the recorded
+//! order, so the hooks, permission handler and in-process tools of the
+//! replaying session run against the recorded inputs.
+//! [`ReplayOptions::verify_prompts`] fails a turn whose prompt is not the
+//! recorded one, so a test notices when the host no longer follows the
+//! recording.
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -27,10 +34,39 @@ pub struct Recording {
     pub turns: Vec<Vec<String>>,
 }
 
+/// How [`replay_with`] plays a recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplayOptions {
+    /// Send the recorded control requests (hook callbacks, `can_use_tool`,
+    /// `mcp_message`, elicitations, dialogs) to the host again and wait for
+    /// each answer before the next frame, so the session's handlers run in
+    /// the recorded order. A request the recording shows withdrawn
+    /// (`control_cancel_request`) is not waited for.
+    ///
+    /// Hook callbacks are matched by registration order: register the same
+    /// hooks, in the same order, as the recorded session. Handlers run for
+    /// real, so their side effects happen again.
+    pub controls: bool,
+    /// Compare each prompt's content with the recorded prompt of its turn.
+    /// A different prompt ends with an `error_during_execution` result
+    /// naming both, and the recorded turn stays for the next prompt.
+    pub verify_prompts: bool,
+}
+
 impl Recording {
     /// Parse a JSONL recording.
     pub fn parse(jsonl: &str) -> Result<Self> {
-        let mut builder = Builder::default();
+        Self::parse_lines(jsonl, false)
+    }
+
+    /// Parse a JSONL recording, keeping the CLI's control requests inside
+    /// the turn they were made in, for [`ReplayOptions::controls`].
+    pub fn parse_with_controls(jsonl: &str) -> Result<Self> {
+        Self::parse_lines(jsonl, true)
+    }
+
+    fn parse_lines(jsonl: &str, controls: bool) -> Result<Self> {
+        let mut builder = Builder { controls, ..Builder::default() };
         for (n, line) in jsonl.lines().enumerate() {
             builder.push(n + 1, line.to_string())?;
         }
@@ -40,8 +76,18 @@ impl Recording {
     /// Read and parse a JSONL recording file, line by line: the file is
     /// never held as a whole beside the parsed recording.
     pub async fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_lines(path.as_ref(), false).await
+    }
+
+    /// [`Recording::load`], keeping the CLI's control requests as
+    /// [`Recording::parse_with_controls`] does.
+    pub async fn load_with_controls(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_lines(path.as_ref(), true).await
+    }
+
+    async fn load_lines(path: &Path, controls: bool) -> Result<Self> {
         let mut lines = BufReader::new(tokio::fs::File::open(path).await?).lines();
-        let mut builder = Builder::default();
+        let mut builder = Builder { controls, ..Builder::default() };
         let mut n = 0;
         while let Some(line) = lines.next_line().await? {
             n += 1;
@@ -65,6 +111,8 @@ struct Builder {
     initialize_response: Option<Value>,
     turns: Vec<Vec<String>>,
     current: Vec<String>,
+    /// Keep the CLI's control requests in their turn.
+    controls: bool,
 }
 
 impl Builder {
@@ -90,7 +138,7 @@ impl Builder {
                     self.initialize_response = Some(frame["response"].get("response").cloned().unwrap_or(Value::Null));
                 }
             }
-            Some("control_request") => {}
+            Some("control_request") if !self.controls => {}
             // A result with `origin` ends a turn the CLI started itself;
             // it is replayed in front of the next prompted turn. Same
             // rule as the live session: `origin: null` is no origin.
@@ -123,11 +171,25 @@ pub async fn replay(path: impl AsRef<Path>, opts: SessionOptions) -> Result<Sess
     connect_recording(recording, opts).await
 }
 
+/// [`replay`] with the checks and control requests `how` selects.
+pub async fn replay_with(path: impl AsRef<Path>, opts: SessionOptions, how: ReplayOptions) -> Result<Session> {
+    let recording = if how.controls {
+        Recording::load_with_controls(path).await?
+    } else {
+        Recording::load(path).await?
+    };
+    connect_recording_with(recording, opts, how).await
+}
+
 pub(crate) async fn connect_recording(recording: Recording, opts: SessionOptions) -> Result<Session> {
+    connect_recording_with(recording, opts, ReplayOptions::default()).await
+}
+
+async fn connect_recording_with(recording: Recording, opts: SessionOptions, how: ReplayOptions) -> Result<Session> {
     let record = crate::session::open_record(&opts).await?;
     let (host, cli) = tokio::io::duplex(1 << 16);
     let (host_out, host_in) = tokio::io::split(host);
-    let fake = tokio::spawn(fake_cli(cli, recording));
+    let fake = tokio::spawn(fake_cli(cli, recording, how));
     let exit = Box::pin(async move { fake.await.ok().map(|()| 0) });
     let stderr_tail = Box::pin(async { String::new() });
     let transport =
@@ -145,43 +207,147 @@ pub(crate) async fn connect_recording(recording: Recording, opts: SessionOptions
     Session::connect(transport, opts, Initialize::default(), record, None).await
 }
 
-async fn fake_cli(io: tokio::io::DuplexStream, recording: Recording) {
+async fn fake_cli(io: tokio::io::DuplexStream, recording: Recording, how: ReplayOptions) {
     let (read, mut write) = tokio::io::split(io);
     let mut lines = BufReader::new(read).lines();
-    let mut turns = recording.turns.into_iter();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        let out: Vec<String> = match msg.get("type").and_then(Value::as_str) {
-            Some("control_request") => {
-                let is_init = msg["request"]["subtype"] == "initialize";
-                let payload = if is_init { recording.initialize_response.clone() } else { json!({}) };
-                vec![json!({
-                    "type": "control_response",
-                    "response": { "subtype": "success", "request_id": msg["request_id"], "response": payload },
-                })
-                .to_string()]
-            }
-            Some("user") => turns.next().map_or_else(|| {
-                vec![
-                    json!({ "type": "user", "isReplay": true, "uuid": msg["uuid"], "message": msg["message"] })
-                        .to_string(),
-                    json!({
-                        "type": "result",
-                        "subtype": "error_during_execution",
-                        "is_error": true,
-                        "errors": ["replay exhausted: no recorded turn left"],
-                        "user_message_uuids": [msg["uuid"]],
-                    })
-                    .to_string(),
-                ]
-            }, |frames| for_prompt(frames, &msg["uuid"])),
-            _ => vec![],
+    let mut turns = recording.turns.into_iter().enumerate().peekable();
+    // Prompts that arrived while a control request waited for its answer.
+    let mut queued = VecDeque::new();
+    loop {
+        let msg = match queued.pop_front() {
+            Some(msg) => msg,
+            None => match next_frame(&mut lines).await {
+                Some(msg) => msg,
+                None => return,
+            },
         };
-        for frame in out {
-            if write.write_all(frame.as_bytes()).await.is_err() || write.write_all(b"\n").await.is_err() {
-                return;
+        match msg.get("type").and_then(Value::as_str) {
+            Some("control_request") => {
+                if !send(&mut write, &control_answer(&msg, &recording.initialize_response)).await {
+                    return;
+                }
             }
+            Some("user") => {
+                let failure = |error: String| {
+                    vec![
+                        json!({ "type": "user", "isReplay": true, "uuid": msg["uuid"], "message": msg["message"] })
+                            .to_string(),
+                        json!({
+                            "type": "result",
+                            "subtype": "error_during_execution",
+                            "is_error": true,
+                            "errors": [error],
+                            "user_message_uuids": [msg["uuid"]],
+                        })
+                        .to_string(),
+                    ]
+                };
+                let diverged = match turns.peek() {
+                    Some((index, frames)) if how.verify_prompts => divergence(*index, frames, &msg),
+                    _ => None,
+                };
+                let frames = match diverged {
+                    Some(error) => failure(error),
+                    None => match turns.next() {
+                        Some((_, frames)) => for_prompt(frames, &msg["uuid"]),
+                        None => failure("replay exhausted: no recorded turn left".into()),
+                    },
+                };
+                let withdrawn = withdrawn_requests(&frames);
+                for frame in frames {
+                    let asked = control_request_id(&frame);
+                    if !send(&mut write, &frame).await {
+                        return;
+                    }
+                    let Some(id) = asked.filter(|id| !withdrawn.contains(id)) else { continue };
+                    // The host's handler runs now; go on once it answered.
+                    loop {
+                        let Some(reply) = next_frame(&mut lines).await else { return };
+                        match reply.get("type").and_then(Value::as_str) {
+                            Some("control_response") if reply["response"]["request_id"] == id.as_str() => break,
+                            Some("control_request") => {
+                                if !send(&mut write, &control_answer(&reply, &recording.initialize_response)).await {
+                                    return;
+                                }
+                            }
+                            Some("user") => queued.push_back(reply),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// The next JSON line the host wrote; `None` once it closed its end.
+async fn next_frame(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+) -> Option<Value> {
+    loop {
+        let line = lines.next_line().await.ok()??;
+        if let Ok(frame) = serde_json::from_str(&line) {
+            return Some(frame);
+        }
+    }
+}
+
+async fn send(write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, frame: &str) -> bool {
+    write.write_all(frame.as_bytes()).await.is_ok() && write.write_all(b"\n").await.is_ok()
+}
+
+/// The answer to a host control request: the recorded payload for
+/// `initialize`, an empty success for anything else.
+fn control_answer(request: &Value, initialize_response: &Value) -> String {
+    let is_init = request["request"]["subtype"] == "initialize";
+    let payload = if is_init { initialize_response.clone() } else { json!({}) };
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request["request_id"], "response": payload },
+    })
+    .to_string()
+}
+
+/// The `request_id` of a recorded CLI control request.
+fn control_request_id(line: &str) -> Option<String> {
+    if !line.contains("\"control_request\"") {
+        return None;
+    }
+    let frame: Value = serde_json::from_str(line).ok()?;
+    (frame["type"] == "control_request").then(|| frame["request_id"].as_str().map(str::to_owned)).flatten()
+}
+
+/// Requests the CLI took back in this turn: the recorded session never
+/// answered them, so the replay does not wait for an answer either.
+fn withdrawn_requests(frames: &[String]) -> HashSet<String> {
+    frames
+        .iter()
+        .filter(|line| line.contains("\"control_cancel_request\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame["type"] == "control_cancel_request")
+        .filter_map(|frame| frame["request_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Why `prompt` is not the prompt recorded for this turn, if it is not. A
+/// turn without an echo (refused before it ran) is not compared.
+fn divergence(index: usize, frames: &[String], prompt: &Value) -> Option<String> {
+    let recorded = frames
+        .iter()
+        .filter(|line| line.contains("\"isReplay\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["type"] == "user" && frame["isReplay"] == true)?;
+    let (expected, got) = (content(&recorded["message"]["content"]), content(&prompt["message"]["content"]));
+    (expected != got).then(|| format!("replay diverged at turn {index}: recorded prompt {expected}, got {got}"))
+}
+
+/// Prompt content in one form: a single text block and a plain string are
+/// the same prompt.
+fn content(content: &Value) -> Value {
+    match content.as_array().map(Vec::as_slice) {
+        Some([block]) if block["type"] == "text" => block["text"].clone(),
+        _ => content.clone(),
     }
 }
 

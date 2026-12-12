@@ -84,6 +84,16 @@ pub struct Event {
     /// Charge or outstanding reservation.
     pub cost: u64,
 }
+/// A task that succeeded, with what it was asked and what it answered.
+#[derive(Clone)]
+pub struct Past {
+    /// Stable task ID.
+    pub id: String,
+    /// The job as submitted.
+    pub job: Job,
+    /// Its output.
+    pub output: Output,
+}
 /// Read-only runtime metrics.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Metrics {
@@ -351,6 +361,7 @@ enum Command {
     Get(String, oneshot::Sender<Result<Waiter>>),
     History(oneshot::Sender<Vec<Event>>),
     Recent(usize, oneshot::Sender<Vec<Event>>),
+    Past(usize, oneshot::Sender<Vec<Past>>),
     Prune(usize, oneshot::Sender<usize>),
     Remember(String, String, String, oneshot::Sender<()>),
     Recall(String, oneshot::Sender<BTreeMap<String, String>>),
@@ -534,6 +545,13 @@ impl Runtime {
     /// Metadata for the newest `limit` retained tasks, newest first.
     pub async fn recent(&self, limit: usize) -> Result<Vec<Event>> {
         self.request(|tx| Command::Recent(limit, tx)).await
+    }
+    /// The newest `limit` retained tasks that succeeded, newest first, each
+    /// with its job and output: the material for comparing a change against
+    /// work already done ([`Experiment::from_past`]). Unlike [Self::history]
+    /// this returns prompts and model output.
+    pub async fn past(&self, limit: usize) -> Result<Vec<Past>> {
+        self.request(|tx| Command::Past(limit, tx)).await
     }
     /// Drop all but the newest `keep` completed records in submission order.
     /// Outstanding tasks, existing Task handles, metrics and budget charges survive.
@@ -783,6 +801,15 @@ impl Actor {
             }
             Command::Recent(limit, tx) => {
                 let _ = tx.send(self.ledger.jobs.iter().rev().take(limit).map(Record::event).collect());
+            }
+            Command::Past(limit, tx) => {
+                let past = self.ledger.jobs.iter().rev().filter_map(|r| match r.outcome.as_deref() {
+                    Some(Ok(output)) => {
+                        Some(Past { id: r.id.clone(), job: (*r.job).clone(), output: output.clone() })
+                    }
+                    _ => None,
+                });
+                let _ = tx.send(past.take(limit).collect());
             }
             Command::Prune(keep, tx) => {
                 let removed = self.prune(keep).await?;

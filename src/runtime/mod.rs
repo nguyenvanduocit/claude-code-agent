@@ -9,6 +9,7 @@ mod approval;
 mod context;
 #[cfg(feature = "dashboard")]
 mod dashboard;
+mod experiment;
 mod scheduler;
 mod team;
 mod workspace;
@@ -17,6 +18,7 @@ pub use approval::*;
 pub use context::*;
 #[cfg(feature = "dashboard")]
 pub use dashboard::*;
+pub use experiment::*;
 pub use scheduler::*;
 pub use team::*;
 pub use workspace::*;
@@ -173,6 +175,15 @@ pub struct Job {
     pub loop_limit: usize,
     /// Optional pre-turn compaction policy for a resumed session.
     pub context: Option<ContextPolicy>,
+    /// Built-in tools this job may use, in place of the runtime's
+    /// `SessionOptions::tools`. `Some(vec![])` gives it none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Tools and permission rules denied to this job on top of the
+    /// runtime's `SessionOptions::disallowed_tools`: a tool name such as
+    /// `Bash` or `mcp__docs__search`, or a rule such as `Skill(review)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
     // Assigned only to the executor's copy. Never accept IDs from a job payload.
     #[serde(skip)]
     id: String,
@@ -197,6 +208,8 @@ impl Job {
             cwd: None,
             loop_limit: 0,
             context: None,
+            tools: None,
+            disallowed_tools: vec![],
             transient: false,
             id: String::new(),
         }
@@ -246,6 +259,10 @@ async fn execute(mut options: SessionOptions, job: Job) -> Result<Output> {
         point.apply(&mut options)?;
     }
     options.model = job.model.clone();
+    if job.tools.is_some() {
+        options.tools = job.tools;
+    }
+    options.disallowed_tools.extend(job.disallowed_tools);
     let cap = job.cap as f64 / 1_000_000.;
     options.max_budget_usd = Some(options.max_budget_usd.map_or(cap, |v| v.min(cap)));
     let persist = options.persist_session && !job.transient;

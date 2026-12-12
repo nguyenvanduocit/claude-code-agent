@@ -73,13 +73,14 @@ pub enum Strategy {
     /// Distribute input lines among workers. The last member reduces their answers.
     MapReduce,
 }
+#[derive(Clone)]
 struct Member {
     name: String,
     instructions: String,
     model: Option<String>,
 }
 /// Named team using the same runtime budgets, priority queue and cancellation.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Team {
     members: Vec<Member>,
 }
@@ -91,6 +92,14 @@ impl Team {
         }
         self.members.push(Member { name: name.into(), instructions: instructions.into(), model });
         Ok(())
+    }
+    /// The same team with one role run by another model: the candidate
+    /// side of an [`Experiment`] that tries a model in one position.
+    pub fn with_model(&self, role: &str, model: &str) -> Result<Self> {
+        let mut team = self.clone();
+        let member = team.members.iter_mut().find(|m| m.name == role).ok_or(Error::Missing)?;
+        member.model = Some(model.into());
+        Ok(team)
     }
     /// Execute the team. Every participant and round is a separate billed job.
     /// Returns selected answers in registration order.
@@ -236,6 +245,7 @@ impl Team {
 }
 
 /// Evaluation data. A case may specify a branch, budget and owner.
+#[derive(Clone)]
 pub struct Case {
     /// Candidate input.
     pub job: Job,
@@ -243,7 +253,7 @@ pub struct Case {
     pub expected: String,
 }
 /// Aggregate per-model evaluation metrics. Failed tasks score zero.
-#[derive(Default, Clone, Debug, Serialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct Evaluation {
     /// Total runs, including failures.
     pub runs: usize,
@@ -258,6 +268,75 @@ pub struct Evaluation {
     /// Tokens reported by successful runs.
     pub tokens: u64,
 }
+/// How much worse than its baseline a model may get before
+/// [`regressions`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tolerance {
+    /// Largest accepted drop of the mean score. Default 0.02.
+    pub score: f64,
+    /// Largest accepted drop of the share of completed runs. Default 0.
+    pub completion: f64,
+    /// Largest accepted growth of the cost per completed run, as a share
+    /// of the baseline (0.2 is 20 %). Default `None`: cost is not compared.
+    pub cost: Option<f64>,
+}
+
+impl Default for Tolerance {
+    fn default() -> Self {
+        Self { score: 0.02, completion: 0.0, cost: None }
+    }
+}
+
+/// One measure of a model that got worse than its baseline allows.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Regression {
+    /// The model.
+    pub model: String,
+    /// `score`, `completion`, `cost`, or `missing` for a baseline model
+    /// the current report does not hold.
+    pub metric: &'static str,
+    /// The baseline's value.
+    pub baseline: f64,
+    /// The current value.
+    pub current: f64,
+}
+
+/// Compare an [`evaluate`](Runtime::evaluate) report with a saved one, as
+/// a gate in CI: run the same cases, load the baseline (an [`Evaluation`]
+/// map serializes to JSON) and fail the build unless the result is empty.
+/// Models only in `current` are not compared. This is a threshold on
+/// means, not a significance test: use enough runs for the means to hold
+/// still, and a tolerance wider than their run-to-run spread.
+#[must_use]
+pub fn regressions(
+    baseline: &BTreeMap<String, Evaluation>,
+    current: &BTreeMap<String, Evaluation>,
+    tolerance: Tolerance,
+) -> Vec<Regression> {
+    let share = |row: &Evaluation| if row.runs == 0 { 0.0 } else { row.completed as f64 / row.runs as f64 };
+    let unit_cost = |row: &Evaluation| if row.completed == 0 { 0.0 } else { row.cost as f64 / row.completed as f64 };
+    let mut found = vec![];
+    for (model, before) in baseline {
+        let mut report = |metric, baseline, current| found.push(Regression { model: model.clone(), metric, baseline, current });
+        let Some(now) = current.get(model) else {
+            report("missing", before.mean_score, 0.0);
+            continue;
+        };
+        if now.mean_score < before.mean_score - tolerance.score {
+            report("score", before.mean_score, now.mean_score);
+        }
+        if share(now) < share(before) - tolerance.completion {
+            report("completion", share(before), share(now));
+        }
+        if let Some(growth) = tolerance.cost
+            && unit_cost(now) > unit_cost(before) * (1.0 + growth)
+        {
+            report("cost", unit_cost(before), unit_cost(now));
+        }
+    }
+    found
+}
+
 impl Runtime {
     async fn batch(&self, jobs: Vec<Job>, race: bool) -> Result<Vec<(usize, Result<Output>)>> {
         let mut workers = JoinSet::new();
@@ -353,5 +432,33 @@ impl Runtime {
             report.insert(model.into(), row);
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::{regressions, Evaluation, Tolerance};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn only_drops_past_the_tolerance_are_reported() {
+        let row = |mean_score, completed, cost| Evaluation { runs: 10, completed, mean_score, cost, ..Default::default() };
+        let baseline = BTreeMap::from([
+            ("a".to_string(), row(0.9, 10, 1000)),
+            ("b".to_string(), row(0.8, 10, 1000)),
+            ("gone".to_string(), row(0.5, 10, 0)),
+        ]);
+        let current = BTreeMap::from([
+            // Within the tolerance on every measure.
+            ("a".to_string(), row(0.89, 10, 1100)),
+            // Worse on all three.
+            ("b".to_string(), row(0.7, 8, 1200)),
+            ("new".to_string(), row(0.1, 1, 0)),
+        ]);
+        let tolerance = Tolerance { cost: Some(0.2), ..Default::default() };
+        let found: Vec<_> = regressions(&baseline, &current, tolerance).into_iter().map(|r| (r.model, r.metric)).collect();
+        let expected = [("b", "score"), ("b", "completion"), ("b", "cost"), ("gone", "missing")];
+        assert_eq!(found, expected.map(|(model, metric)| (model.to_string(), metric)));
+        assert!(regressions(&baseline, &baseline, Tolerance::default()).is_empty());
     }
 }

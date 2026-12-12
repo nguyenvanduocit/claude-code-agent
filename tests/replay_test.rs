@@ -191,3 +191,91 @@ fn result_and_permission_metadata_survive_decoding() {
     })).unwrap();
     assert!(request.non_blocking() && request.auto_mode_unchecked());
 }
+
+/// A recording with the CLI's control requests: a hook callback, a
+/// permission request that was answered, and one the CLI withdrew.
+const CONTROLS: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_0","response":{}}}
+{"type":"user","isReplay":true,"uuid":"rec-1","message":{"role":"user","content":[{"type":"text","text":"list files"}]},"session_id":"s1"}
+{"type":"control_request","request_id":"cli-1","request":{"subtype":"hook_callback","callback_id":"hook_0","input":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}}}
+{"type":"control_request","request_id":"cli-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}
+{"type":"control_request","request_id":"cli-3","request":{"subtype":"can_use_tool","tool_name":"Never","input":{}}}
+{"type":"control_cancel_request","request_id":"cli-3"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"listed"}]},"session_id":"s1"}
+{"type":"result","subtype":"success","session_id":"s1"}
+{"type":"user","isReplay":true,"uuid":"rec-2","message":{"role":"user","content":"again"},"session_id":"s1"}
+{"type":"result","subtype":"success","session_id":"s1"}
+"#;
+
+#[tokio::test]
+async fn controls_run_the_host_handlers_again() {
+    use claude_code_agent::protocol::{HookEventKind, HookOutput, ToolDecision};
+    use claude_code_agent::replay::{replay_with, ReplayOptions};
+    use claude_code_agent::{CanUseTool, HookRegistry};
+    use std::sync::{Arc, Mutex};
+
+    let path = std::env::temp_dir().join(format!("claude-code-agent-controls-{}.jsonl", std::process::id()));
+    std::fs::write(&path, CONTROLS).expect("write recording");
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let options = || {
+        let mut hooks = HookRegistry::new();
+        let seen = calls.clone();
+        hooks.on(HookEventKind::PreToolUse, Some("Bash"), move |payload| {
+            let seen = seen.clone();
+            async move {
+                let command = payload.tool_input.as_ref().map(|input| input["command"].clone()).unwrap_or_default();
+                seen.lock().expect("lock").push(format!("hook {command}"));
+                HookOutput::allow()
+            }
+        });
+        let seen = calls.clone();
+        SessionOptions {
+            hooks,
+            can_use_tool: Some(CanUseTool::new(move |request| {
+                let seen = seen.clone();
+                async move {
+                    // The withdrawn request is delivered and then cancelled;
+                    // a handler stuck on it must not hold up the replay.
+                    if request.tool_name == "Never" {
+                        std::future::pending::<()>().await;
+                    }
+                    seen.lock().expect("lock").push(format!("permission {}", request.tool_name));
+                    ToolDecision::allow()
+                }
+            })),
+            ..Default::default()
+        }
+    };
+
+    let how = ReplayOptions { controls: true, verify_prompts: true };
+    let agent = Agent::new(replay_with(&path, options(), how).await.expect("replay"));
+    let (text, _) = tokio::time::timeout(std::time::Duration::from_secs(10), turn(&agent, "list files"))
+        .await
+        .expect("the turn ends");
+    assert_eq!(text, "listed");
+    assert_eq!(*calls.lock().expect("lock"), ["hook \"ls\"", "permission Bash"]);
+
+    // A prompt the recording does not hold at this point fails, and the
+    // recorded turn stays for the right prompt.
+    let mut stream = agent.prompt("something else").await.expect("send");
+    let mut error = None;
+    while let Some(ev) = stream.next().await {
+        match ev {
+            AgentEvent::Error(e) => error = Some(e.message),
+            AgentEvent::Done(_) => break,
+            _ => {}
+        }
+        if error.is_some() {
+            break;
+        }
+    }
+    let error = error.expect("diverged prompt fails");
+    assert!(error.contains("replay diverged at turn 1"), "{error}");
+    turn(&agent, "again").await;
+
+    // Without `controls` the handlers stay untouched, as before.
+    calls.lock().expect("lock").clear();
+    let agent = Agent::new(replay(&path, options()).await.expect("replay"));
+    assert_eq!(turn(&agent, "anything").await.0, "listed");
+    assert!(calls.lock().expect("lock").is_empty());
+    let _ = std::fs::remove_file(path);
+}

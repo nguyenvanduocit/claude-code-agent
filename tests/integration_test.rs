@@ -637,3 +637,112 @@ async fn native_session_controls() -> anyhow::Result<()> {
     std::fs::remove_dir_all(dir)?;
     check?
 }
+
+/// A conversation put to sleep and woken runs in a new process that still
+/// holds the first turn: the installed CLI resumes its own transcript.
+#[tokio::test]
+#[ignore = "requires Claude Code, uses a loopback fixture"]
+async fn durable_session_resumes_the_conversation() -> anyhow::Result<()> {
+    use claude_code_agent::DurableSession;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    let dir = std::env::temp_dir().join(format!("sdk-durable-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    // Model requests that carried a prompt of this test, in order.
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let api = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers).await.unwrap_or(0) > 0 {}
+            let size = headers.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            }).unwrap_or(0);
+            let mut body = vec![0; size];
+            if reader.read_exact(&mut body).await.is_err() { continue }
+            let Ok(request) = serde_json::from_slice::<Value>(&body) else { continue };
+            let messages = request["messages"].to_string();
+            if !headers.starts_with("POST /v1/messages") || !messages.contains("DURABLE_") { continue }
+            seen.lock().unwrap().push(messages);
+            let events = [
+                json!({"type":"message_start","message":{"id":"msg_probe","type":"message","role":"assistant",
+                    "model":"claude-haiku-4-5","content":[],"stop_reason":null,"stop_sequence":null,
+                    "usage":{"input_tokens":5,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+                    "usage":{"output_tokens":1}}),
+                json!({"type":"message_stop"}),
+            ];
+            let data: String = events.iter()
+                .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+                .collect();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let opts = SessionOptions {
+        cwd: Some(dir.clone()), model: Some("haiku".into()), setting_sources: Some(vec![]),
+        clear_env: true, strict_mcp_config: true, tools: Some(vec![]),
+        env: vec![
+            ("PATH".into(), std::env::var("PATH")?),
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()),
+            ("ANTHROPIC_API_KEY".into(), "local-fixture".into()),
+            ("ANTHROPIC_BASE_URL".into(), format!("http://{address}")),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+        ], ..Default::default()
+    };
+    let check = timeout(Duration::from_secs(90), async {
+        let chat = DurableSession::new(opts, Initialize::default(), None);
+        let ask = |text: &'static str| {
+            let chat = chat.clone();
+            async move {
+                let mut stream = chat.prompt(text).await?;
+                let mut said = String::new();
+                while let Some(event) = stream.next().await {
+                    match event {
+                        AgentEvent::Text(t) => said.push_str(&t),
+                        AgentEvent::Done(_) => break,
+                        AgentEvent::Error(e) => anyhow::bail!("turn failed: {e}"),
+                        _ => {}
+                    }
+                }
+                anyhow::Ok(said)
+            }
+        };
+        assert_eq!(ask("DURABLE_FIRST").await?, "ok");
+        let first = chat.session().await?;
+        let (pid, id) = (first.pid(), chat.session_id().await);
+        assert!(pid.is_some() && id.is_some());
+        drop(first);
+
+        assert!(chat.hibernate().await?);
+        assert!(chat.is_hibernating().await);
+
+        assert_eq!(ask("DURABLE_SECOND").await?, "ok");
+        let second = chat.session().await?;
+        assert_ne!(second.pid(), pid, "a new process");
+        assert_eq!((chat.launches(), chat.session_id().await), (2, id));
+        chat.close().await;
+
+        let requests = requests.lock().unwrap();
+        let resumed = requests.iter().find(|messages| messages.contains("DURABLE_SECOND"))
+            .ok_or_else(|| anyhow::anyhow!("no model request for the second prompt"))?;
+        assert!(resumed.contains("DURABLE_FIRST"), "the woken process lost the first turn");
+        anyhow::Ok(())
+    }).await;
+    api.abort();
+    std::fs::remove_dir_all(dir)?;
+    check?
+}

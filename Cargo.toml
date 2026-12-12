@@ -9,7 +9,7 @@ repository = "https://github.com/nguyenvanduocit/claude-code-agent"
 readme = "README.md"
 keywords = ["claude", "claude-code", "anthropic", "agent", "sdk"]
 categories = ["api-bindings", "asynchronous"]
-include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE"]
+include = ["src/**", "examples/**", "tests/**", "README.md", "PROTOCOL.md", "LICENSE"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -20,6 +20,7 @@ members = ["claude-code-agent-macros"]
 [features]
 default = []
 proxy = ["tokio/io-std", "tokio/signal"]
+simulator = ["tokio/io-std"]
 runtime = ["dep:tempfile", "dep:fs2", "serde/rc"]
 dashboard = ["runtime", "dep:axum", "tokio/net"]
 multi-account = ["dep:chrono"]
@@ -79,6 +80,23 @@ name = "claude-proxy"
 path = "src/bin/claude-proxy.rs"
 required-features = ["proxy"]
 
+[[bin]]
+name = "claude-sim"
+path = "src/bin/claude-sim.rs"
+required-features = ["simulator"]
+
+[[test]]
+name = "simulator"
+required-features = ["simulator"]
+
+[[test]]
+name = "hibernate"
+required-features = ["simulator"]
+
+[[example]]
+name = "simulator"
+required-features = ["simulator"]
+
 [[example]]
 name = "proxy"
 required-features = ["proxy"]
@@ -89,4 +107,8 @@ required-features = ["dashboard"]
 
 [[example]]
 name = "runtime"
+required-features = ["runtime"]
+
+[[example]]
+name = "experiment"
 required-features = ["runtime"]

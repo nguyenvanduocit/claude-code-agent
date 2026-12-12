@@ -115,6 +115,7 @@ pub mod auth;
 pub mod background;
 pub mod compaction;
 pub mod fs_events;
+pub mod hibernate;
 pub mod hooks;
 pub mod lifecycle;
 pub mod mcp;
@@ -132,11 +133,14 @@ pub mod resources;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod session;
+#[cfg(feature = "simulator")]
+pub mod simulator;
 
 // ── Top-level re-exports ───────────────────────────────────────────────────────
 
 pub use auth::{ClaudeAuth, LoginMethod};
 pub use agent::{Agent, AgentError, AgentEvent, AgentStream, TurnError, TurnResult};
+pub use hibernate::DurableSession;
 pub use hooks::HookRegistry;
 pub use lifecycle::{ChildProcess, ChildProcessEvent, SessionState, TaskEvent, TaskStage};
 pub use mcp::{SdkMcpServer, SdkTool, ToolContent, ToolContext, ToolResult};

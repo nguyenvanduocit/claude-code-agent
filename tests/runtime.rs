@@ -430,3 +430,113 @@ async fn history_is_bounded_and_transitions_journal_the_job_once() {
     assert!(matches!(rt.task(big.id()).await, Err(Error::Missing)));
     rt.shutdown().await.unwrap();
 }
+
+/// A stand-in model: `strong` solves every sum, any other model only those
+/// under ten; without the `Calc` tool nobody solves anything. A combining
+/// job answers with the best of the results it was given.
+fn solver(job: Job) -> impl Future<Output = Result<Output>> {
+    let answer = |text: &str| {
+        let sum: u32 = text.split('+').filter_map(|n| n.trim().parse::<u32>().ok()).sum();
+        let able = job.model.as_deref() == Some("strong") || sum < 10;
+        if able && !job.disallowed_tools.iter().any(|tool| tool == "Calc") { sum.to_string() } else { "?".into() }
+    };
+    let text = match job.prompt.split_once("\nTask:\n") {
+        // Combining: keep a branch result that is a number.
+        Some((_, rest)) => rest.lines().find(|line| line.parse::<u32>().is_ok() && !line.contains('+')).unwrap_or("?").into(),
+        None if job.prompt.contains("carefully") => answer(job.prompt.lines().next().unwrap()).replace('?', "12"),
+        None => answer(job.prompt.lines().next().unwrap()),
+    };
+    std::future::ready(Ok(Output { text, cost: 10, tokens: 1, model: job.model.unwrap_or_default(), ..Default::default() }))
+}
+
+#[tokio::test]
+async fn experiments_compare_variants_case_by_case() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let rt = Runtime::with_executor(Config { concurrency: 4, ..Default::default() }, move |job| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        solver(job)
+    })
+    .await
+    .unwrap();
+    let exact = |case: Arc<Case>, out: Output| async move { f64::from(out.text == case.expected) };
+    let sums = [("1+2", "3"), ("6+6", "12"), ("2+2", "4"), ("9+9", "18"), ("7+8", "15"), ("3+4", "7"), ("8+8", "16")];
+    let cases = || sums.iter().map(|(sum, total)| Case { job: Job::new(*sum), expected: (*total).into() }).collect();
+
+    // A new model, and a tool taken away, against the jobs as they are.
+    let report = Experiment::new(cases())
+        .variant(Variant::model("strong"))
+        .variant(Variant::without("no-calc", &["Calc"]))
+        .runs(2)
+        .run(&rt, exact)
+        .await
+        .unwrap();
+    assert_eq!(report.baseline, "baseline");
+    let strong = &report.versus["strong"];
+    assert_eq!((strong.verdict, strong.wins, strong.losses, strong.ties), (Verdict::Better, 4, 0, 3));
+    assert_eq!(strong.cost_ratio, Some(1.));
+    assert!(strong.interval.0 > 0.);
+    let ablated = &report.versus["no-calc"];
+    assert_eq!((ablated.verdict, ablated.wins, ablated.losses), (Verdict::Worse, 0, 3));
+    assert_eq!(ablated.deltas, [-1., 0., -1., 0., 0., -1., 0.]);
+    assert_eq!((report.scores["strong"].mean_score, report.scores["strong"].runs), (1., 14));
+
+    // Fork into two approaches and combine: better answers, three jobs each.
+    let report = Experiment::new(cases())
+        .variant(Variant::fork_and_combine("forked", &["Answer directly.", "Work carefully."], "Pick the right result."))
+        .run(&rt, exact)
+        .await
+        .unwrap();
+    let forked = &report.versus["forked"];
+    assert_eq!((forked.wins, forked.losses), (1, 0));
+    assert_eq!(forked.verdict, Verdict::Inconclusive);
+    assert_eq!(forked.cost_ratio, Some(3.));
+
+    // One role of a team on another model.
+    let mut team = Team::default();
+    team.add("solver", "solve", None).unwrap();
+    assert_eq!(team.with_model("nobody", "strong").err(), Some(Error::Missing));
+    let report = Experiment::new(cases())
+        .baseline(Variant::team("team", team.clone(), Strategy::Parallel))
+        .variant(Variant::team("team-strong", team.with_model("solver", "strong").unwrap(), Strategy::Parallel))
+        .run(&rt, exact)
+        .await
+        .unwrap();
+    assert_eq!((report.baseline.as_str(), report.versus["team-strong"].verdict), ("team", Verdict::Better));
+
+    // Against work already done: the stored outputs are the baseline, and
+    // only the variant runs.
+    let past = rt.past(1000).await.unwrap();
+    let plain: Vec<Past> = past.into_iter().filter(|done| done.job.prompt.len() == 3 && done.job.model.is_none()).take(20).collect();
+    assert!(plain.len() >= 7);
+    let before = calls.load(Ordering::Relaxed);
+    let same = |case: Arc<Case>, out: Output| async move {
+        let sum: u32 = case.job.prompt.split('+').map(|n| n.parse::<u32>().unwrap()).sum();
+        f64::from(out.text == sum.to_string())
+    };
+    let replayed = Experiment::from_past(plain.clone()).variant(Variant::model("strong")).run(&rt, same).await.unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed) - before, plain.len());
+    assert_eq!((replayed.baseline.as_str(), replayed.scores["recorded"].runs), ("recorded", plain.len()));
+    assert_eq!(replayed.versus["strong"].losses, 0);
+    assert!(replayed.versus["strong"].wins > 0);
+
+    // A model as the scorer.
+    let judged = Runtime::with_executor(Config::default(), |job| {
+        let grade = if job.prompt.contains("<answer>\ngood\n</answer>") { "9" } else { "no idea" };
+        assert_eq!(job.tools, Some(vec![]));
+        std::future::ready(Ok(Output { text: grade.into(), ..Default::default() }))
+    })
+    .await
+    .unwrap();
+    let grader = judge(&judged, Some("strong".into()), "Prefer short answers.");
+    let case = Arc::new(Case { job: Job::new("task"), expected: "reference".into() });
+    assert_eq!(grader(case.clone(), Output { text: "good".into(), ..Default::default() }).await, 0.9);
+    assert!(grader(case, Output { text: "bad".into(), ..Default::default() }).await.is_nan());
+
+    // Nothing to compare, or two variants with one name.
+    assert_eq!(Experiment::new(cases()).run(&rt, exact).await.err(), Some(Error::Invalid));
+    let twice = Experiment::new(cases()).variant(Variant::unchanged("baseline"));
+    assert_eq!(twice.run(&rt, exact).await.err(), Some(Error::Invalid));
+    rt.shutdown().await.unwrap();
+    judged.shutdown().await.unwrap();
+}

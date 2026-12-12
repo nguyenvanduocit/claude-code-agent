@@ -177,12 +177,15 @@ claude-code-agent/
 │   ├── hooks.rs         # HookRegistry: async closures → initialize `hooks` + hook_callback
 │   ├── mcp.rs           # in-process MCP servers (SdkMcpServer, SdkTool) via mcp_message
 │   ├── pool.rs          # SessionPool: pre-warmed sessions, idle reuse
-│   ├── replay.rs        # record stdout to JSONL, replay without a process
+│   ├── replay.rs        # record stdout to JSONL, replay without a process (optionally re-asking control requests)
+│   ├── simulator.rs     # scripted CLI with faults and a host-side protocol checker (feature `simulator`)
+│   ├── hibernate.rs     # DurableSession: close the idle process, resume it on demand
 │   ├── compaction.rs    # /compact with custom instructions
 │   ├── background.rs    # TaskTree over background_tasks_changed snapshots
 │   ├── fs_events.rs     # FsEvent decoded from FileChanged/CwdChanged/DirectoryAdded
 │   └── middleware.rs    # ready-made hook policies (ToolAllowList)
 ├── claude-code-agent-macros/   # #[claude_tool] → <fn>_tool_def() + <fn>_tool()
+├── PROTOCOL.md          # the stream-JSON protocol and the rules the simulator checks
 ├── scripts/             # cli-parity.py: SDK coverage of the installed CLI's flags and requests
 └── tests/               # integration_test.rs (live CLI, --ignored), replay_test.rs, macro_usage.rs,
                          # fake_cli.rs (session behaviour against a fake CLI; runs on every CI OS)

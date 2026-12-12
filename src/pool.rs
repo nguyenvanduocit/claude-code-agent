@@ -369,7 +369,7 @@ impl Drop for PooledSession {
 }
 
 /// `path` with `n` before its extension: `hi.jsonl` → `hi.3.jsonl`.
-fn numbered(path: &std::path::Path, n: u64) -> std::path::PathBuf {
+pub(crate) fn numbered(path: &std::path::Path, n: u64) -> std::path::PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = match path.extension() {
         Some(ext) => format!("{stem}.{n}.{}", ext.to_string_lossy()),

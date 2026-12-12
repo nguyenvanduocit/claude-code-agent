@@ -333,6 +333,45 @@ async fn main() -> anyhow::Result<()> {
 | Exchange typed messages | Register a receiver per name with `Mailbox<T>`. `send` awaits capacity and returns an acknowledgement receiver. The consuming worker calls `Letter::acknowledge`. |
 | Select a result | `rt.best_of(job, n, score)` selects the highest finite score, breaking ties by candidate order. Use `best_proposal` for file edits. |
 | Compare models | `rt.evaluate(&cases, &models, runs, score)` reports mean score, completion count, cost, execution time and tokens. Failures contribute zero to the score. |
+| Gate a change in CI | Save an `evaluate` report as JSON, then `regressions(&baseline, &current, Tolerance::default())` lists each model whose score, completion share or cost per run got worse than the tolerance. It compares means and is not a significance test. |
+
+### Does a change make the answers better?
+
+`evaluate` ranks models on the same prompt. An `Experiment` answers the wider question: run the same cases the current way and a changed way, and compare case by case.
+
+```rust,no_run
+use claude_code_agent::runtime::{judge, Case, Experiment, Runtime, Strategy, Team, Variant};
+
+async fn compare(rt: &Runtime, cases: Vec<Case>, team: Team) -> anyhow::Result<()> {
+    let report = Experiment::new(cases)
+        .variant(Variant::model("claude-opus-5-5"))                 // a new model
+        .variant(Variant::without("no-search", &["WebSearch"]))     // a tool or skill taken away
+        .variant(Variant::fork_and_combine(                         // fork in two, then combine
+            "two-ways",
+            &["Solve it top-down.", "Solve it from the tests."],
+            "Combine the two results into the best single answer.",
+        ))
+        .variant(Variant::team("reviewer-swapped", team.with_model("reviewer", "claude-opus-5-5")?, Strategy::Critic))
+        .runs(3)
+        .run(rt, judge(rt, Some("claude-opus-5-5".into()), "A good answer is correct and complete."))
+        .await?;
+    for (name, versus) in &report.versus {
+        println!("{name}: {:?} {:+.2} {:?}, {}W/{}L, cost x{:.1}",
+            versus.verdict, versus.mean_delta, versus.interval, versus.wins, versus.losses,
+            versus.cost_ratio.unwrap_or(1.0));
+    }
+    Ok(())
+}
+```
+
+| Question | How |
+| --- | --- |
+| Is a new model better on work we already did? | `Experiment::from_past(rt.past(200).await?)` turns past jobs into cases. Their stored outputs are the baseline, so only the variants run. `rt.past` returns prompts and outputs: treat it like the snapshot file. |
+| Is it better in one position of a pipeline? | Compare `Variant::team(name, team, strategy)` with the same team after `team.with_model(role, model)`, or write the pipeline in `Variant::custom`. |
+| What do we lose without a tool or skill? | `Variant::without(name, &["Bash"])` adds to `Job::disallowed_tools`; `Job::tools` replaces the built-in tool list. An entry is a tool name or a permission rule such as `Skill(review)`. |
+| Does forking and combining pay off? | `Variant::fork_and_combine` runs one branch per approach side by side and a last job that combines them. Give the case's job a `branch` checkpoint to fork from that point. Its output carries the cost of every job, so `cost_ratio` shows the price. |
+
+Each `Paired` result has wins, losses and ties per case, the mean score difference with a 95 % interval from resampling the cases, and a verdict: `Better` or `Worse` when the whole interval is on one side of zero, otherwise `Inconclusive`. Fewer than five cases are always `Inconclusive`. The interval covers the spread between cases; raise `runs` to steady each case's own score. The scorer is an async function of the case and the output. `judge` asks a model for a grade from 0 to 10, and is billed like any other job. Variants run one job after another, each under the runtime's budgets. Forked branches share the working directory, so use read-only tools.
 
 JSONL replay does not run tools. A live fork also requires the original persisted CLI transcript in the same project. A checkpoint without a message UUID follows the transcript tip. Transcript navigation does not restore files. Use a snapshot or reversible patch separately.
 
@@ -553,6 +592,27 @@ Every idle session is a live `claude` process. Set `PoolConfig::idle_timeout` to
 
 A session with a custom prompt or runtime MCP changes is retired before the next checkout. Dropping a reusable pooled session returns it. Before the next task gets it, its conversation is cleared and its model, effort and permission mode are reset. With `disable_slash_commands` the conversation cannot be cleared, so a used session is not handed out again.
 
+## Sleeping conversations
+
+Every idle `Session` is a live `claude` process. A `DurableSession` keeps the conversation and lets the process go: after `idle` without a turn it closes the CLI, and the next prompt starts a new one with `--resume`. A CLI that died is replaced the same way.
+
+```rust
+use claude_code_agent::{DurableSession, Initialize, SessionOptions};
+use std::time::Duration;
+
+let chat = DurableSession::new(SessionOptions::default(), Initialize::default(), Some(Duration::from_secs(300)));
+let mut stream = chat.prompt("hello").await?;        // starts the CLI
+// ... five idle minutes later the process is gone ...
+let mut stream = chat.prompt("still there?").await?; // resumes the conversation
+```
+
+- Call `chat.session().await?` for each use instead of keeping the `Session`: a kept handle fails with `Closed` after the next hibernation. `hibernate()` closes the process now, and fails with `Busy` during a turn.
+- The CLI's transcript carries the conversation, so `persist_session` must stay on and the new process must see the same transcript directory. With `persist_session: false`, `hibernate()` returns `SessionError::NotResumable`.
+- A model, effort, permission mode or system prompt changed on the live session, and MCP servers set at runtime, do not survive a wake. Put them in the launch options with `chat.update_options(|o| ...)`. The idle timer leaves a session with a runtime system prompt or runtime MCP servers running.
+- With `record`, each later process writes to its own file (`hi.jsonl`, `hi.2.jsonl`, …).
+
+`DurableSession::with_launcher` starts each process your way. Together with `Session::connect_io(output, input, exit, options, init)`, which runs a session over streams you opened yourself, the CLI can live behind SSH, a socket or a container's exec stream while hooks, permission handlers and in-process tools stay in your program. Such a session owns no process: `close()` closes the input and waits for `exit`, and ending the remote process tree is yours to do.
+
 ## Testing without the CLI
 
 Record a live session once, then replay it in tests with no process and no API cost:
@@ -562,6 +622,50 @@ let opts = SessionOptions { record: Some("hi.jsonl".into()), ..Default::default(
 // ... run the session ...
 let session = claude_code_agent::replay::replay("hi.jsonl", SessionOptions::default()).await?;
 ```
+
+A plain replay plays the recorded frames and leaves your handlers alone. To run them against the recording, use `replay_with`:
+
+```rust
+use claude_code_agent::replay::{replay_with, ReplayOptions};
+
+let how = ReplayOptions { controls: true, verify_prompts: true };
+let session = replay_with("hi.jsonl", opts_with_the_same_hooks, how).await?;
+```
+
+- `controls` sends the recorded hook callbacks, permission requests and in-process MCP calls to the session again, in the recorded order, and waits for each answer. Register the same hooks in the same order as the recorded session. Handlers run for real, so their side effects happen again. The replay runs no CLI tools and restores no files.
+- `verify_prompts` fails a turn whose prompt differs from the recorded one, with an error naming both, so a test notices when the host stops following the recording.
+
+### A scripted CLI
+
+Enable the `simulator` feature to write the CLI's side of a session as data, including the failures a recording rarely holds:
+
+```rust
+use claude_code_agent::simulator::{Fault, Script, Simulator, Turn};
+use claude_code_agent::{Agent, Initialize, SessionOptions};
+
+let sim = Simulator::new(Script::new()
+    .turn(Turn::reply("hello"))
+    .turn(Turn::new()
+        .request(serde_json::json!({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}))
+        .text("half an answer")
+        .fault(Fault::Exit(1))));
+let session = sim.connect(SessionOptions::default(), Initialize::default()).await?;
+// ... drive the session ...
+assert!(sim.report().violations.is_empty());
+```
+
+A turn can emit text and raw frames, ask the host a control request and wait for the answer, pause, or fail: `Hang`, `Stall`, `Exit(code)`, `Garbage` (a line that is not UTF-8), `Partial` (a frame cut short) and `Oversize(bytes)`. `sim.report()` returns the prompts received, the host's answer to each scripted request and every protocol violation. Run `cargo run --features simulator --example simulator` for a tour.
+
+A script is JSON, so the same file drives the `claude-sim` binary, which stands in for `claude` under a harness in any language:
+
+```sh
+cargo build --features simulator --bin claude-sim
+export CLAUDE_SIM_SCRIPT="$PWD/examples/sim_script.json"
+export CLAUDE_SIM_REPORT="$PWD/target/sim-report.json"
+export CLAUDE_SIM_STRICT=1   # exit code 3 when the harness broke the protocol
+```
+
+Point the harness's executable path at `target/debug/claude-sim` (`SessionOptions::binary` in this SDK). The simulator plays only its script: it runs no model and no tools. [PROTOCOL.md](PROTOCOL.md) describes the protocol and the rules the simulator checks.
 
 ## More
 
@@ -593,6 +697,8 @@ git push origin v0.13.0
 After a Claude Code update, run `python3 -I scripts/cli-parity.py` to list new CLI flags and requests the SDK doesn't support yet. For AOT executables, pass `--sdk-types /path/to/sdk.d.ts` using the official Agent SDK declaration for the matching CLI release (e.g. SDK 0.3.345 for CLI 2.1.345). Deliberate gaps and their reasons are in `scripts/cli-parity-ignore.txt`.
 
 Run `python3 -I scripts/upstream/audit.py 2.1.346 target/audit --compare` to compare the companion SDK declarations with the preceding published patch. Inspect `sdk.diff`, `hook-contracts.json`, `report.md` and `status` in the output directory. The audit checks startup settings, update destinations and selected result values, then runs offline CLI probes against the downloaded version. A clean report covers the checks listed in the report.
+
+[PROTOCOL.md](PROTOCOL.md) describes the stream-JSON protocol as the SDK speaks it; `tests/simulator.rs` drives the session with random scripts (`SIM_SEEDS=2000 cargo test --features simulator --test simulator random` runs more of them).
 
 To read the CLI's own source, run `python3 -I scripts/decompile-claude.py`. For builds containing JS source, it unpacks the installed `claude` binary into `target/claude-src/<version>/`; `DESIGN.md` cites those files as `chunk-*.js:line`.
 

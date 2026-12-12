@@ -78,6 +78,11 @@ pub enum SessionError {
     /// Inline delivery requires an object and an explicit acknowledgement from the CLI.
     #[error("initialize settings: {0}")]
     InitializeSettings(&'static str),
+    /// The session's transcript is not saved
+    /// (`SessionOptions::persist_session` is off), so its process cannot be
+    /// closed and resumed later.
+    #[error("the session is not persisted and cannot be resumed")]
+    NotResumable,
     /// A recording passed to `replay` that cannot be replayed.
     #[error("invalid recording: {0}")]
     InvalidRecording(String),
@@ -776,6 +781,38 @@ impl Session {
             job,
         };
         Self::connect(transport, opts, init, record, startup_settings).await
+    }
+
+    /// Run a session over byte streams the host opened itself, for a CLI
+    /// that runs somewhere else: behind SSH, a socket, a container's exec
+    /// stream. `output` carries the CLI's stdout, `input` its stdin, and
+    /// `exit` resolves with the exit code once the remote CLI is gone
+    /// (`None` when unknown). The remote side starts the CLI with the
+    /// stream-json flags [`Session::spawn`] uses; of `opts`, the handlers
+    /// (hooks, `can_use_tool`, MCP servers, …), `record`, `control_timeout`
+    /// and `max_frame_bytes` apply, and the process options do not.
+    ///
+    /// The session owns no process: `close()` closes `input` and waits for
+    /// `exit`, and ending the remote process tree is the host's job.
+    pub async fn connect_io<R, W, E>(output: R, input: W, exit: E, opts: SessionOptions, init: Initialize) -> Result<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+        E: Future<Output = Option<i32>> + Send + 'static,
+    {
+        let record = open_record(&opts).await?;
+        let transport = Transport {
+            stdin: Box::new(input),
+            stdout: Box::new(output),
+            exit: Box::pin(exit),
+            stderr_tail: Box::pin(async { String::new() }),
+            pgid: None,
+            #[cfg(unix)]
+            marker: None,
+            #[cfg(windows)]
+            job: None,
+        };
+        Self::connect(transport, opts, init, record, None).await
     }
 
     /// Run the session over an already-started CLI (process or replay) and
@@ -2420,6 +2457,9 @@ struct ReaderCleanup {
 
 impl Drop for ReaderCleanup {
     fn drop(&mut self) {
+        // Before the streams end: a caller that has seen its stream close
+        // must not find `is_busy()` still counting that prompt.
+        self.prompts.clear();
         {
             let mut f = lock(&self.fanout);
             f.ended = true;
@@ -2427,7 +2467,6 @@ impl Drop for ReaderCleanup {
             f.observers.clear();
         }
         self.pending.clear();
-        self.prompts.clear();
         // Handlers still waiting (a permission prompt, an elicitation) have
         // no CLI left to answer.
         self.responder.in_flight.retain(|_, task| {

@@ -1,0 +1,18 @@
+{
+  "version": "2.1.346",
+  "session_id": "sim-session",
+  "controls": { "get_usage": { "windows": [] } },
+  "turns": [
+    { "steps": [{ "text": "Hello from the simulator." }] },
+    {
+      "steps": [
+        { "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } },
+        { "emit": { "type": "system", "subtype": "task_started", "session_id": "$session_id", "task_id": "t1" } },
+        { "delay_ms": 20 },
+        { "text": "You said: $prompt" },
+        { "result": { "total_cost_usd": 0.01 } }
+      ]
+    },
+    { "steps": [{ "text": "about to fail" }, { "fault": { "exit": 1 } }] }
+  ]
+}
