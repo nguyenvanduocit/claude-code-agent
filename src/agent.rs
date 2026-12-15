@@ -272,7 +272,7 @@ impl Agent {
     #[cfg(feature = "multi-account")]
     pub(crate) async fn managed_prompt(&self, text: &str) -> Result<AgentStream, AgentError> {
         let mut active = false;
-        self.stream_prompt(UserMessage::text(text), move |msg, _| {
+        self.stream_prompt(UserMessage::text(text), move |msg, partial| {
             if let InboundMessage::Assistant(a) = msg
                 && a.parent_tool_use_id.is_none()
                 && let Some(kind @ ("rate_limit" | "authentication_failed")) = a.error.as_ref().and_then(|v| v.as_str())
@@ -282,23 +282,24 @@ impl Agent {
             }
             // Track activity before UI deduplication. A complete assistant
             // block may arrive without a matching delta (even in partial mode).
-            match msg {
-                InboundMessage::Assistant(a) if !a.message.content.is_empty() => {}
-                InboundMessage::StreamEvent(s) if matches!(
+            let activity = match msg {
+                InboundMessage::Assistant(a) => !a.message.content.is_empty(),
+                InboundMessage::StreamEvent(s) => matches!(
                     s.event["type"].as_str(), Some("content_block_start" | "content_block_delta")
-                ) || s.event.get("delta").is_some() => {}
-                InboundMessage::User(u) if u.message.as_ref().and_then(|m| m.content.as_array())
-                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")) => {}
-                InboundMessage::Result(_) => return to_events(msg, false),
-                InboundMessage::Other(v) if v["type"] == "rate_limit_event" => return to_events(msg, false),
-                _ => return vec![],
+                ) || s.event.get("delta").is_some(),
+                InboundMessage::User(u) => u.message.as_ref().and_then(|m| m.content.as_array())
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")),
+                _ => false,
+            };
+            // The same events a public Agent stream carries, so a host can
+            // render the turn; the retry decision needs only the first
+            // activity marker in front of them.
+            let mut events = to_events(msg, partial);
+            if activity && !active {
+                active = true;
+                events.insert(0, AgentEvent::Other { kind: "account_activity".into(), data: serde_json::Value::Null });
             }
-            // The retry decision needs only the first activity marker.
-            if active {
-                return vec![];
-            }
-            active = true;
-            vec![AgentEvent::Other { kind: "account_activity".into(), data: serde_json::Value::Null }]
+            events
         }).await
     }
 

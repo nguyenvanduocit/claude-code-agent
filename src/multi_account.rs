@@ -960,6 +960,14 @@ impl Conversation {
     /// Retry an explicitly rejected API turn on another account only before
     /// any reply or tool activity. Never replay a partially executed turn.
     pub async fn prompt(&mut self, text: &str) -> Result<TurnResult> {
+        self.prompt_with(text, |_| {}).await
+    }
+
+    /// [Self::prompt] that also hands every event of each attempt to
+    /// `on_event`, for hosts that render the turn as it streams. A retried
+    /// attempt starts over on the next account, so its events follow the
+    /// rejected attempt's.
+    pub async fn prompt_with(&mut self, text: &str, mut on_event: impl FnMut(&AgentEvent) + Send) -> Result<TurnResult> {
         let mut tried = Vec::new();
         if self.generation.is_some() && !self.manager.state().sessions.contains_key(&self.id) {
             return Err(if self.manager.state().closed { Error::Shutdown } else { Error::Interrupted });
@@ -1003,7 +1011,7 @@ impl Conversation {
                     return Err(e);
                 }
             };
-            let (outcome, retry) = run_turn(&session, &attempt, text).await;
+            let (outcome, retry) = run_turn(&session, &attempt, text, &mut on_event).await;
             self.park(session, &next);
             attempt.finish(outcome.is_ok());
             if !retry {
@@ -1022,7 +1030,12 @@ impl Conversation {
     }
 }
 
-async fn run_turn(session: &Session, attempt: &Attempt, text: &str) -> (Result<TurnResult>, bool) {
+async fn run_turn(
+    session: &Session,
+    attempt: &Attempt,
+    text: &str,
+    on_event: &mut (dyn FnMut(&AgentEvent) + Send),
+) -> (Result<TurnResult>, bool) {
     let Ok(mut events) = Agent::new(session.clone()).managed_prompt(text).await else {
         return (Err(Error::Cli), false);
     };
@@ -1030,6 +1043,7 @@ async fn run_turn(session: &Session, attempt: &Attempt, text: &str) -> (Result<T
     let mut refusal = None;
     let mut partial = false;
     while let Some(event) = events.next().await {
+        on_event(&event);
         match event {
             AgentEvent::Other { kind, data } if kind == "rate_limit_event" => {
                 let info = &data["rate_limit_info"];
