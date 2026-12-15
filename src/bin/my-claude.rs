@@ -219,6 +219,103 @@ fn until(time: SystemTime) -> String {
     }
 }
 
+
+// ── theme ───────────────────────────────────────────────────────────────────
+
+const FG: Color = Color::Rgb(0xd0, 0xd4, 0xde);
+const DIM: Color = Color::Rgb(0x6b, 0x70, 0x80);
+const ACCENT: Color = Color::Rgb(0x56, 0xc8, 0xd8);
+const TOOLC: Color = Color::Rgb(0xc8, 0x92, 0xf0);
+const ERRC: Color = Color::Rgb(0xe0, 0x6c, 0x75);
+const HEAD: Color = Color::Rgb(0xe8, 0xc8, 0x7a);
+const CODE_FG: Color = Color::Rgb(0xe6, 0xdb, 0x74);
+const CODE_BG: Color = Color::Rgb(0x2a, 0x2c, 0x38);
+const BORDER: Color = Color::Rgb(0x3a, 0x3e, 0x4c);
+
+/// Cap the measure so prose stays readable on an ultra-wide terminal.
+const CONTENT_MAX: u16 = 100;
+
+// ── markdown ────────────────────────────────────────────────────────────────
+
+/// A light markdown pass: headings, bullets, fenced code, inline bold and code.
+/// Not a full engine — enough that a streamed answer reads as prose, not source.
+fn markdown(text: &str) -> Vec<Line<'static>> {
+    let base = Style::new().fg(FG);
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for raw in text.split('\n') {
+        if raw.trim_start().starts_with("\u{60}\u{60}\u{60}") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            out.push(Line::from(Span::styled(format!("  {raw}"), Style::new().fg(CODE_FG).bg(CODE_BG))));
+            continue;
+        }
+        if let Some(h) = raw.strip_prefix("### ").or_else(|| raw.strip_prefix("## ")).or_else(|| raw.strip_prefix("# ")) {
+            out.push(Line::from(inline(h, Style::new().fg(HEAD).add_modifier(Modifier::BOLD))));
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        let indent = raw.len() - trimmed.len();
+        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let mut spans = vec![Span::styled(format!("{}• ", " ".repeat(indent)), Style::new().fg(ACCENT))];
+            spans.extend(inline(rest, base));
+            out.push(Line::from(spans));
+            continue;
+        }
+        out.push(Line::from(inline(raw, base)));
+    }
+    out
+}
+
+/// Split one line into spans, styling `code` and **bold** runs.
+fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\u{60}' {
+            flush(&mut buf, &mut spans, base);
+            i += 1;
+            let mut code = String::new();
+            while i < chars.len() && chars[i] != '\u{60}' {
+                code.push(chars[i]);
+                i += 1;
+            }
+            i += usize::from(i < chars.len());
+            spans.push(Span::styled(code, Style::new().fg(CODE_FG).bg(CODE_BG)));
+        } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            flush(&mut buf, &mut spans, base);
+            i += 2;
+            let mut bold = String::new();
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '*') {
+                bold.push(chars[i]);
+                i += 1;
+            }
+            if i + 1 < chars.len() {
+                i += 2;
+            } else if i < chars.len() {
+                bold.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::styled(bold, base.add_modifier(Modifier::BOLD)));
+        } else {
+            buf.push(chars[i]);
+            i += 1;
+        }
+    }
+    flush(&mut buf, &mut spans, base);
+    spans
+}
+
+fn flush(buf: &mut String, spans: &mut Vec<Span<'static>>, style: Style) {
+    if !buf.is_empty() {
+        spans.push(Span::styled(std::mem::take(buf), style));
+    }
+}
+
 // ── transcript model ────────────────────────────────────────────────────────
 
 enum Item {
@@ -233,27 +330,24 @@ enum Item {
 
 impl Item {
     fn lines(&self) -> Vec<Line<'static>> {
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(DIM);
         match self {
-            Item::User(text) => {
-                let style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-                prefixed("▌ ", text, style)
-            }
-            Item::Assistant(text) => text.split('\n').map(|l| Line::raw(l.to_owned())).collect(),
+            Item::User(text) => prefixed("▌ ", text, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Item::Assistant(text) => markdown(text),
             Item::Thinking(text) => text
                 .split('\n')
                 .map(|l| Line::from(Span::styled(l.to_owned(), dim.add_modifier(Modifier::ITALIC))))
                 .collect(),
             Item::Tool { name, summary } => vec![Line::from(vec![
-                Span::styled(format!("● {name}"), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("● {name}"), Style::new().fg(TOOLC).add_modifier(Modifier::BOLD)),
                 Span::raw("  "),
                 Span::styled(summary.clone(), dim),
             ])],
             Item::ToolError(text) => {
-                vec![Line::from(Span::styled(format!("  ✗ {}", truncate(text, 200)), Style::new().fg(Color::Red)))]
+                vec![Line::from(Span::styled(format!("  ✗ {}", truncate(text, 200)), Style::new().fg(ERRC)))]
             }
             Item::Note(text) => text.split('\n').map(|l| Line::from(Span::styled(l.to_owned(), dim))).collect(),
-            Item::Error(text) => vec![Line::from(Span::styled(text.clone(), Style::new().fg(Color::Red)))],
+            Item::Error(text) => vec![Line::from(Span::styled(text.clone(), Style::new().fg(ERRC)))],
         }
     }
 }
@@ -575,30 +669,43 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
-    let inner_w = area.width.saturating_sub(2);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(BORDER))
+        .title(Span::styled(" my-claude ", Style::new().fg(DIM)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    // Cap the measure and inset it by two cells, so prose wraps at a readable
+    // width and never touches the border, however wide the terminal is.
+    let content_w = inner.width.saturating_sub(2).min(CONTENT_MAX);
+    let content = Rect { x: inner.x + 1, y: inner.y, width: content_w, height: inner.height };
+
     let mut lines: Vec<Line> = Vec::new();
     for item in &app.items {
         lines.extend(item.lines());
         lines.push(Line::raw(""));
     }
-    let total: u16 = lines.iter().map(|l| rows(l, inner_w)).sum();
-    let view = area.height.saturating_sub(2);
-    let max = total.saturating_sub(view);
-    if app.follow {
-        app.scroll = max;
+    let total: u16 = lines.iter().map(|l| rows(l, content_w)).sum();
+    let view = content.height;
+    if total <= view {
+        // Bottom-align a short transcript so it sits just above the input.
+        app.scroll = 0;
+        let pad = view - total;
+        let mut padded = vec![Line::raw(""); pad as usize];
+        padded.extend(lines);
+        lines = padded;
     } else {
-        app.scroll = app.scroll.min(max);
+        let max = total.saturating_sub(view);
+        app.scroll = if app.follow { max } else { app.scroll.min(max) };
     }
-    let block =
-        Block::default().borders(Borders::ALL).border_style(Style::new().fg(Color::DarkGray)).title(" my-claude ");
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.scroll, 0)).block(block);
-    f.render_widget(para, area);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.scroll, 0));
+    f.render_widget(para, content);
 }
 
 fn draw_input(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let running = app.turn.is_some();
-    let (border, hint) =
-        if running { (Color::DarkGray, " running — Esc to cancel ") } else { (Color::Cyan, " prompt ") };
+    let (border, hint) = if running { (BORDER, " running — Esc to cancel ") } else { (ACCENT, " prompt ") };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(border))
@@ -633,9 +740,9 @@ fn draw_status(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let right = format!("${:.4} · {state} ", app.cost);
     let pad = (area.width as usize).saturating_sub(left.chars().count() + right.chars().count());
     let line = Line::from(vec![
-        Span::styled(left, Style::new().fg(Color::Black).bg(Color::Cyan)),
-        Span::styled(" ".repeat(pad), Style::new().bg(Color::Cyan)),
-        Span::styled(right, Style::new().fg(Color::Black).bg(Color::Cyan)),
+        Span::styled(left, Style::new().fg(Color::Black).bg(ACCENT)),
+        Span::styled(" ".repeat(pad), Style::new().bg(ACCENT)),
+        Span::styled(right, Style::new().fg(Color::Black).bg(ACCENT)),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }
