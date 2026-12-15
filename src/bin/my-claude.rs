@@ -366,6 +366,10 @@ fn prefixed(prefix: &str, text: &str, style: Style) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn line_width(line: &Line) -> usize {
+    line.spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
 /// Rows a wrapped line occupies at `width`.
 fn rows(line: &Line, width: u16) -> u16 {
     let w = line.spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
@@ -480,7 +484,7 @@ impl App {
                     self.assistant = Some(self.items.len() - 1);
                 }
             },
-            AgentEvent::Thinking(text) => self.push(Item::Thinking(text)),
+            AgentEvent::Thinking(text) if !text.trim().is_empty() => self.push(Item::Thinking(text)),
             AgentEvent::ToolUse { name, input, .. } => self.push(Item::Tool { name, summary: summary(&input, 200) }),
             AgentEvent::ToolResult { content, is_error: true, .. } => self.push(Item::ToolError(first_text(&content))),
             AgentEvent::System { subtype, data } if subtype == "init" => {
@@ -684,7 +688,14 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     let mut lines: Vec<Line> = Vec::new();
     for item in &app.items {
-        lines.extend(item.lines());
+        let mut rendered = item.lines();
+        while rendered.last().is_some_and(|l| line_width(l) == 0) {
+            rendered.pop();
+        }
+        if rendered.is_empty() {
+            continue;
+        }
+        lines.extend(rendered);
         lines.push(Line::raw(""));
     }
     let total: u16 = lines.iter().map(|l| rows(l, content_w)).sum();
