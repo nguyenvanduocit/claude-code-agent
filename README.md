@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.15.0"
+claude-code-agent = "0.16.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -223,7 +223,7 @@ session.decide_held_peer_message(&hold_id, HoldDecision::Deliver, None).await?; 
 session.set_peer_delivery(&PeerDelivery { shows_held_messages: Some(true), ..Default::default() }).await?;
 ```
 
-The hold is later reported `Released` (an `IncomingPrompt` with the same uuid follows) or `Dropped`. A `prompt` stream carries no `PeerMessageHold`; it carries an `IncomingPrompt` only when the CLI merged that message into the stream's own turn. CLIs without the feature answer both requests with an error. The frames behind this are in `tests/fixtures/peer`.
+The hold is later reported `Released` (an `IncomingPrompt` with the same uuid follows) or `Dropped`. A `prompt` stream carries no `PeerMessageHold`; it carries an `IncomingPrompt` only when the CLI merged that message into the stream's own turn. CLIs without the feature answer both requests with an error. `SessionOptions::messaging_socket_path` names the socket the CLI listens on, so the host knows the `uds:` address others send to (`examples/peer_messages.rs`). The frames behind this are in `tests/fixtures/peer`.
 
 ### Message timestamps
 
@@ -718,6 +718,10 @@ Point the harness's executable path at `target/debug/claude-sim` (`SessionOption
 
 Runnable programs are in `examples/`. Run `cargo test --test integration_test native_session_controls -- --ignored` to exercise an installed CLI against a local model fixture without an account.
 
+## Migration from 0.15.0
+
+`AgentEvent` gained `IncomingPrompt` and `PeerMessageHold` (it is `non_exhaustive`, so a `_` arm already covers them). A `peer_message_hold` frame is now `AgentEvent::PeerMessageHold` instead of `AgentEvent::System`, and a `prompt` stream no longer yields it. A prompt written with `Session::send` instead of `send_prompt` is not tracked and shows up in `watch()` as an `IncomingPrompt`. `SessionOptions` gained `messaging_socket_path`; build it with `..Default::default()`.
+
 ## Migration from 0.12.0
 
 Remove the `code_mode` option and any binary patch or version error handling. Use `session.code_mode_active()` for detection and handle unsupported controls where they are called. Replace `set_system_prompt(model, prompt)` with `set_system_prompt(prompt)`.
@@ -729,8 +733,8 @@ Remove the `code_mode` option and any binary patch or version error handling. Us
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.15.0 -m v0.15.0
-git push origin v0.15.0
+git tag -a v0.16.0 -m v0.16.0
+git push origin v0.16.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.

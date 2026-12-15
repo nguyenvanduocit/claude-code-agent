@@ -355,6 +355,11 @@ pub struct SessionOptions {
     pub autocompact: Option<Autocompact>,
     /// `--permission-prompts`: who answers permission prompts.
     pub permission_prompts: Option<PermissionPrompts>,
+    /// `--messaging-socket-path`: where the CLI listens for messages from
+    /// other Claude Code sessions, so the host knows its address (the
+    /// `uds:<path>` other sessions send to). The CLI picks a path under
+    /// `/tmp/cc-socks` when unset.
+    pub messaging_socket_path: Option<std::path::PathBuf>,
     /// `--worktree`: run in a new git worktree; `Some(None)` names it
     /// automatically.
     pub worktree: Option<Option<String>>,
@@ -467,6 +472,7 @@ impl Default for SessionOptions {
             files: vec![],
             autocompact: None,
             permission_prompts: None,
+            messaging_socket_path: None,
             worktree: None,
             bare: false,
             safe_mode: false,
@@ -2165,6 +2171,7 @@ fn cli_args(opts: &SessionOptions) -> Vec<String> {
         flag("--file", Some(spec.clone()));
     }
     flag("--autocompact", opts.autocompact.map(super::protocol::Autocompact::to_arg));
+    flag("--messaging-socket-path", opts.messaging_socket_path.as_ref().map(|p| p.display().to_string()));
     flag("--permission-prompts", opts.permission_prompts.map(|p| p.as_str().into()));
     if let Some(Some(name)) = &opts.worktree {
         flag("--worktree", Some(name.clone()));

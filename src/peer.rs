@@ -436,6 +436,28 @@ mod tests {
         assert_eq!(envelope("<cross-session-message from-name=\"n\">\nb\n</cross-session-message>"), None);
     }
 
+    fn frame(extra: Value) -> InboundUserMessage {
+        let mut f = json!({ "type": "user", "isReplay": true, "uuid": "u1", "message": { "role": "user", "content": [
+            { "type": "text", "text": "wake up" }] } });
+        f.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+        serde_json::from_value(f).expect("frame")
+    }
+
+    #[test]
+    fn only_echoes_the_host_did_not_send_are_incoming() {
+        // A wakeup: no origin, no envelope.
+        let p = IncomingPrompt::from_frame(&frame(json!({ "wakeup_source": "loop_wakeup" }))).expect("incoming");
+        assert_eq!((p.content.as_str(), p.peer, p.wakeup_source.as_deref()), ("wake up", None, Some("loop_wakeup")));
+        // Remote Control or anything else foreign: incoming, no sender.
+        assert_eq!(IncomingPrompt::from_frame(&frame(json!({}))).expect("incoming").peer, None);
+        // Not an echo, a subagent's, or the host's own.
+        assert_eq!(IncomingPrompt::from_frame(&frame(json!({ "isReplay": false }))), None);
+        assert_eq!(IncomingPrompt::from_frame(&frame(json!({ "parent_tool_use_id": "t" }))), None);
+        let mut own = frame(json!({}));
+        own.host_sent = true;
+        assert_eq!(IncomingPrompt::from_frame(&own), None);
+    }
+
     #[test]
     fn requests_carry_only_what_was_set() {
         assert_eq!(
