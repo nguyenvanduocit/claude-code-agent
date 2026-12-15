@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.14.0"
+claude-code-agent = "0.15.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -453,6 +453,27 @@ cargo run --features multi-account --example multi_account
 cargo run --features multi-account --example account_provider
 ```
 
+### Streaming a turn
+
+`chat.prompt_with(text, |event| ...)` works like `prompt` and also hands every `AgentEvent` of the turn to the callback as it arrives, so a host can render text, thinking and tool calls live. When a rejected attempt is retried on another account, the retry's events follow the rejected attempt's in the same callback.
+
+### `my-claude`: a terminal client on the pool
+
+The `my-claude` binary is a full-screen terminal client for Claude Code that runs one conversation on the account pool and moves to another account when the current one is rate limited or its credential fails. List accounts in `~/.my-claude/accounts.json` (or the path in `MY_CLAUDE_ACCOUNTS`), each with a `token` or a `token_env` naming the variable that holds it:
+
+```json
+{"accounts": [
+  {"id": "main", "name": "Main", "token_env": "CLAUDE_TOKEN_MAIN"},
+  {"id": "backup", "token_env": "CLAUDE_TOKEN_BACKUP"}
+]}
+```
+
+```sh
+cargo run --features proxy,multi-account,tui --bin my-claude
+```
+
+Inside, `/accounts` lists the pool, `/switch <id>` changes account, `/usage <id>` reads its quota and `/help` shows the keys.
+
 ### Routing and monitoring
 
 - Requests prefer their current account. New conversations consider availability, load, health and reported utilization. Each account has a bounded FIFO queue. Change `set_limits`, `enable` or `disable` at runtime. Disable before removing a busy account and let active work finish.
@@ -688,8 +709,8 @@ Remove the `code_mode` option and any binary patch or version error handling. Us
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.14.0 -m v0.14.0
-git push origin v0.14.0
+git tag -a v0.15.0 -m v0.15.0
+git push origin v0.15.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.

@@ -193,19 +193,19 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn tool_preview(content: &Value, structured: &Option<Value>) -> String {
-    if let Some(s) = structured {
-        if let Some(out) = s.get("stdout").and_then(Value::as_str) {
-            let mut t = out.to_owned();
-            if let Some(err) = s.get("stderr").and_then(Value::as_str) {
-                if !err.is_empty() {
-                    if !t.is_empty() {
-                        t.push('\n');
-                    }
-                    t.push_str(err);
-                }
+    if let Some(s) = structured
+        && let Some(out) = s.get("stdout").and_then(Value::as_str)
+    {
+        let mut t = out.to_owned();
+        if let Some(err) = s.get("stderr").and_then(Value::as_str)
+            && !err.is_empty()
+        {
+            if !t.is_empty() {
+                t.push('\n');
             }
-            return t;
+            t.push_str(err);
         }
+        return t;
     }
     first_text(content)
 }
@@ -347,13 +347,13 @@ fn render_table(out: &mut Vec<Line<'static>>, rows: &[Vec<String>], base: Style,
     for (ri, r) in rows.iter().enumerate() {
         let style = if ri == 0 { base.add_modifier(Modifier::BOLD) } else { base };
         let mut spans = Vec::new();
-        for c in 0..cols {
+        for (c, &w) in width.iter().enumerate() {
             if c > 0 {
                 spans.push(Span::styled(" │ ", dim));
             }
             let cell = r.get(c).map(String::as_str).unwrap_or("");
             spans.extend(inline(cell, style));
-            let pad = width[c].saturating_sub(inline_width(cell));
+            let pad = w.saturating_sub(inline_width(cell));
             if pad > 0 && c + 1 < cols {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
@@ -662,12 +662,12 @@ impl App {
 
     fn finish_tool(&mut self, id: &str, is_error: bool, preview: String) {
         for item in self.items.iter_mut().rev() {
-            if let Item::Tool { id: tid, status, result, .. } = item {
-                if tid == id {
-                    *status = if is_error { ToolStatus::Error } else { ToolStatus::Ok };
-                    *result = (!preview.trim().is_empty()).then_some(preview);
-                    return;
-                }
+            if let Item::Tool { id: tid, status, result, .. } = item
+                && tid == id
+            {
+                *status = if is_error { ToolStatus::Error } else { ToolStatus::Ok };
+                *result = (!preview.trim().is_empty()).then_some(preview);
+                return;
             }
         }
     }
@@ -728,7 +728,7 @@ impl App {
                 let note = if detail.is_empty() { subtype.clone() } else { format!("{subtype}: {detail}") };
                 self.push(Item::Note(note));
             }
-            AgentEvent::Error(e) => self.push(Item::Error(format!("{}", e.message))),
+            AgentEvent::Error(e) => self.push(Item::Error(e.message.to_string())),
             AgentEvent::Subagent { parent_tool_use_id, event } => {
                 self.on_subagent(parent_tool_use_id, *event);
             }
@@ -778,11 +778,11 @@ impl App {
     }
 
     fn finish_turn(&mut self, outcome: Result<TurnResult, PoolError>) {
-        if let Some(mut done) = self.done.take() {
-            if let Ok(conv) = done.try_recv() {
-                self.preferred = conv.account_id().map(str::to_owned).or_else(|| self.preferred.take());
-                self.chat = Some(conv);
-            }
+        if let Some(mut done) = self.done.take()
+            && let Ok(conv) = done.try_recv()
+        {
+            self.preferred = conv.account_id().map(str::to_owned).or_else(|| self.preferred.take());
+            self.chat = Some(conv);
         }
         self.turn = None;
         self.started = None;
