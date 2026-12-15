@@ -192,6 +192,24 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+fn tool_preview(content: &Value, structured: &Option<Value>) -> String {
+    if let Some(s) = structured {
+        if let Some(out) = s.get("stdout").and_then(Value::as_str) {
+            let mut t = out.to_owned();
+            if let Some(err) = s.get("stderr").and_then(Value::as_str) {
+                if !err.is_empty() {
+                    if !t.is_empty() {
+                        t.push('\n');
+                    }
+                    t.push_str(err);
+                }
+            }
+            return t;
+        }
+    }
+    first_text(content)
+}
+
 fn summary(input: &Value, max: usize) -> String {
     let field = ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"]
         .iter()
@@ -227,6 +245,7 @@ const DIM: Color = Color::Rgb(0x6b, 0x70, 0x80);
 const ACCENT: Color = Color::Rgb(0x56, 0xc8, 0xd8);
 const TOOLC: Color = Color::Rgb(0xc8, 0x92, 0xf0);
 const ERRC: Color = Color::Rgb(0xe0, 0x6c, 0x75);
+const OKC: Color = Color::Rgb(0x7f, 0xd8, 0x8f);
 const HEAD: Color = Color::Rgb(0xe8, 0xc8, 0x7a);
 const CODE_FG: Color = Color::Rgb(0xe6, 0xdb, 0x74);
 const CODE_BG: Color = Color::Rgb(0x2a, 0x2c, 0x38);
@@ -400,10 +419,25 @@ enum Item {
     User(String),
     Assistant(String),
     Thinking(String),
-    Tool { name: String, summary: String },
-    ToolError(String),
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        status: ToolStatus,
+        result: Option<String>,
+    },
     Note(String),
     Error(String),
+}
+
+impl Item {
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToolStatus {
+    Running,
+    Ok,
+    Error,
 }
 
 impl Item {
@@ -416,13 +450,29 @@ impl Item {
                 .split('\n')
                 .map(|l| Line::from(Span::styled(l.to_owned(), dim.add_modifier(Modifier::ITALIC))))
                 .collect(),
-            Item::Tool { name, summary } => vec![Line::from(vec![
-                Span::styled(format!("● {name}"), Style::new().fg(TOOLC).add_modifier(Modifier::BOLD)),
-                Span::raw("  "),
-                Span::styled(summary.clone(), dim),
-            ])],
-            Item::ToolError(text) => {
-                vec![Line::from(Span::styled(format!("  ✗ {}", truncate(text, 200)), Style::new().fg(ERRC)))]
+            Item::Tool { name, summary, status, result, .. } => {
+                let bullet = match status {
+                    ToolStatus::Running => DIM,
+                    ToolStatus::Ok => OKC,
+                    ToolStatus::Error => ERRC,
+                };
+                let mut lines = vec![Line::from(vec![
+                    Span::styled("● ", Style::new().fg(bullet)),
+                    Span::styled(name.clone(), Style::new().fg(TOOLC).add_modifier(Modifier::BOLD)),
+                    Span::raw("  "),
+                    Span::styled(summary.clone(), dim),
+                ])];
+                if let Some(text) = result {
+                    let body = if *status == ToolStatus::Error { Style::new().fg(ERRC) } else { dim };
+                    let shown: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                    for l in shown.iter().take(8) {
+                        lines.push(Line::from(Span::styled(format!("    {}", truncate(l, 160)), body)));
+                    }
+                    if shown.len() > 8 {
+                        lines.push(Line::from(Span::styled(format!("    … +{} dòng", shown.len() - 8), dim)));
+                    }
+                }
+                lines
             }
             Item::Note(text) => text.split('\n').map(|l| Line::from(Span::styled(l.to_owned(), dim))).collect(),
             Item::Error(text) => vec![Line::from(Span::styled(text.clone(), Style::new().fg(ERRC)))],
@@ -546,6 +596,18 @@ impl App {
         self.follow = true;
     }
 
+    fn finish_tool(&mut self, id: &str, is_error: bool, preview: String) {
+        for item in self.items.iter_mut().rev() {
+            if let Item::Tool { id: tid, status, result, .. } = item {
+                if tid == id {
+                    *status = if is_error { ToolStatus::Error } else { ToolStatus::Ok };
+                    *result = (!preview.trim().is_empty()).then_some(preview);
+                    return;
+                }
+            }
+        }
+    }
+
     fn on_agent(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Text(text) => match self.assistant {
@@ -560,13 +622,33 @@ impl App {
                 }
             },
             AgentEvent::Thinking(text) if !text.trim().is_empty() => self.push(Item::Thinking(text)),
-            AgentEvent::ToolUse { name, input, .. } => self.push(Item::Tool { name, summary: summary(&input, 200) }),
-            AgentEvent::ToolResult { content, is_error: true, .. } => self.push(Item::ToolError(first_text(&content))),
+            AgentEvent::ToolUse { id, name, input, .. } => self.push(Item::Tool {
+                id,
+                name,
+                summary: summary(&input, 200),
+                status: ToolStatus::Running,
+                result: None,
+            }),
+            AgentEvent::ToolResult { tool_use_id, content, is_error, structured } => {
+                self.finish_tool(&tool_use_id, is_error, tool_preview(&content, &structured));
+            }
             AgentEvent::System { subtype, data } if subtype == "init" => {
                 if let Some(id) = data["session_id"].as_str() {
                     self.resume = Some(id.to_owned());
                 }
             }
+            AgentEvent::ModelFallback { from, to, .. } => self.push(Item::Note(format!("model {from} → {to}"))),
+            AgentEvent::System { subtype, data }
+                if subtype.contains("hook") || subtype == "permission_denied" || subtype == "api_retry" =>
+            {
+                let detail = ["reason", "message", "systemMessage"]
+                    .iter()
+                    .find_map(|k| data.get(*k).and_then(Value::as_str))
+                    .unwrap_or("");
+                let note = if detail.is_empty() { subtype.clone() } else { format!("{subtype}: {detail}") };
+                self.push(Item::Note(note));
+            }
+            AgentEvent::Error(e) => self.push(Item::Error(format!("{}", e.message))),
             AgentEvent::Compacted { trigger, .. } => self.push(Item::Note(format!("context compacted ({trigger})"))),
             _ => {}
         }
