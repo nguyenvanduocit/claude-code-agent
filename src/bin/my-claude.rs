@@ -35,7 +35,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -232,8 +232,11 @@ const CODE_FG: Color = Color::Rgb(0xe6, 0xdb, 0x74);
 const CODE_BG: Color = Color::Rgb(0x2a, 0x2c, 0x38);
 const BORDER: Color = Color::Rgb(0x3a, 0x3e, 0x4c);
 
-/// Cap the measure so prose stays readable on an ultra-wide terminal.
-const CONTENT_MAX: u16 = 100;
+/// Left inset and width shared by transcript, composer and footer, so the UI
+/// lines up down the left edge and uses the full terminal width.
+fn column(area: Rect) -> (u16, u16) {
+    (area.x + 2, area.width.saturating_sub(4))
+}
 
 // ── markdown ────────────────────────────────────────────────────────────────
 
@@ -657,29 +660,27 @@ impl App {
 // ── rendering ───────────────────────────────────────────────────────────────
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
-    let input_rows = (app.input.split('\n').count() as u16).clamp(1, 6) + 2;
-    let areas =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(input_rows), Constraint::Length(1)]).split(f.area());
+    let input_rows = (app.input.split('\n').count() as u16).max(1).min(f.area().height / 3) + 2;
+    let areas = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(input_rows),
+        Constraint::Length(1),
+    ])
+    .split(f.area());
     draw_transcript(f, app, areas[0]);
-    draw_input(f, app, areas[1]);
-    draw_status(f, app, areas[2]);
+    draw_input(f, app, areas[2]);
+    draw_status(f, app, areas[3]);
     if app.perm.is_some() {
         draw_perm(f, app);
     }
 }
 
 fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::new().fg(BORDER))
-        .title(Span::styled(" my-claude ", Style::new().fg(DIM)));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // Cap the measure and inset it by two cells, so prose wraps at a readable
-    // width and never touches the border, however wide the terminal is.
-    let content_w = inner.width.saturating_sub(2).min(CONTENT_MAX);
-    let content = Rect { x: inner.x + 1, y: inner.y, width: content_w, height: inner.height };
+    // No border around the transcript — just breathing room. The measure is
+    // capped and centered so prose wraps at a readable width on any terminal.
+    let (x, content_w) = column(area);
+    let content = Rect { x, y: area.y + 1, width: content_w, height: area.height.saturating_sub(1) };
 
     let mut lines: Vec<Line> = Vec::new();
     for item in &app.items {
@@ -703,48 +704,73 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     f.render_widget(para, content);
 }
 
-fn draw_input(f: &mut ratatui::Frame, app: &App, area: Rect) {
+fn draw_input(f: &mut ratatui::Frame, app: &App, full: Rect) {
+    let (x, w) = column(full);
+    let area = Rect { x, y: full.y, width: w, height: full.height };
     let running = app.turn.is_some();
-    let (border, hint) = if running { (BORDER, " running — Esc to cancel ") } else { (ACCENT, " prompt ") };
+    let border = if running { BORDER } else { ACCENT };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
-        .title(hint)
         .padding(Padding::horizontal(1));
-    let para = Paragraph::new(app.input.as_str()).block(block).wrap(Wrap { trim: false });
-    f.render_widget(para, area);
+    let glyph_style = Style::new().fg(if running { DIM } else { ACCENT }).add_modifier(Modifier::BOLD);
+    let para = if app.input.is_empty() && !running {
+        Paragraph::new(Line::from(vec![
+            Span::styled("❯ ", glyph_style),
+            Span::styled("Ask anything — Enter to send, /help for commands", Style::new().fg(DIM)),
+        ]))
+    } else {
+        let text = app.input.replace('\n', "\n  ");
+        Paragraph::new(Line::from(vec![Span::styled("❯ ", glyph_style), Span::styled(text, Style::new().fg(FG))]))
+            .wrap(Wrap { trim: false })
+    };
+    f.render_widget(para.block(block), area);
     if !running {
         let before = &app.input[..app.byte(app.cursor)];
         let last = before.rsplit('\n').next().unwrap_or("");
         let row = before.matches('\n').count() as u16;
-        let col = last.chars().count() as u16;
-        f.set_cursor_position((area.x + 2 + col, area.y + 1 + row));
+        let col = last.chars().count() as u16 + if row == 0 { 2 } else { 0 };
+        f.set_cursor_position((area.x + 4 + col, area.y + 1 + row));
     }
 }
 
-fn draw_status(f: &mut ratatui::Frame, app: &App, area: Rect) {
+fn draw_status(f: &mut ratatui::Frame, app: &App, full: Rect) {
+    let (x, w) = column(full);
+    let area = Rect { x, y: full.y, width: w, height: full.height };
+    let dim = Style::new().fg(DIM);
     let current =
         app.chat.as_ref().and_then(|c| c.account_id().map(str::to_owned)).or_else(|| app.preferred.clone());
     let acct = app.manager.list().into_iter().find(|s| Some(&s.id) == current.as_ref());
-    let state = if let Some(start) = app.started {
-        format!("{} thinking {}s", SPINNER[app.tick % SPINNER.len()], start.elapsed().as_secs())
-    } else {
-        "idle".to_owned()
-    };
-    let mut left = String::new();
+
+    let mut left = vec![Span::raw("  ")];
     if let Some(s) = acct {
-        let quota =
-            s.quota.values().find_map(|q| q.utilization).map(|u| format!(" · {:.0}%", u * 100.0)).unwrap_or_default();
-        left = format!(" {} ({}){quota}", s.id, format!("{:?}", s.health).to_lowercase());
+        left.push(Span::styled(s.id.clone(), Style::new().fg(ACCENT)));
+        left.push(Span::styled(format!(" {}", format!("{:?}", s.health).to_lowercase()), dim));
+        if let Some(u) = s.quota.values().find_map(|q| q.utilization) {
+            left.push(Span::styled(format!("  {:.0}%", u * 100.0), dim));
+        }
     }
-    let right = format!("${:.4} · {state} ", app.cost);
-    let pad = (area.width as usize).saturating_sub(left.chars().count() + right.chars().count());
-    let line = Line::from(vec![
-        Span::styled(left, Style::new().fg(Color::Black).bg(ACCENT)),
-        Span::styled(" ".repeat(pad), Style::new().bg(ACCENT)),
-        Span::styled(right, Style::new().fg(Color::Black).bg(ACCENT)),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+    if let Some(m) = &app.model {
+        left.push(Span::styled(format!("  {m}"), dim));
+    }
+
+    let right = if let Some(start) = app.started {
+        vec![
+            Span::styled(format!("{} ", SPINNER[app.tick % SPINNER.len()]), Style::new().fg(ACCENT)),
+            Span::styled(format!("{}s", start.elapsed().as_secs()), dim),
+            Span::styled(format!("   ${:.4}  ", app.cost), dim),
+        ]
+    } else {
+        vec![Span::styled(format!("${:.4}  ", app.cost), dim)]
+    };
+
+    let used: usize = left.iter().chain(&right).map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(used);
+    let mut spans = left;
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(right);
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_perm(f: &mut ratatui::Frame, app: &App) {
