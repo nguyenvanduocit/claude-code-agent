@@ -1737,9 +1737,12 @@ impl Session {
         self.exchange(&request_id, subtype, timeout, &envelope).await
     }
 
+    /// Move the running CLI to another account's OAuth token in place: no restart, the conversation
+    /// and its process stay. Returns once the CLI acknowledges the update; on an error, assume the old
+    /// token is still in use and restart the session to change accounts.
     // A top-level stream-json frame with a regular control_response acknowledgement.
     #[cfg(feature = "multi-account")]
-    pub(crate) async fn switch_account(&self, token: &str) -> Result<()> {
+    pub async fn switch_account(&self, token: &str) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let frame = serde_json::json!({
             "type": "update_environment_variables", "request_id": id,
