@@ -687,6 +687,7 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let content = Rect { x, y: area.y + 1, width: content_w, height: area.height.saturating_sub(1) };
 
     let mut lines: Vec<Line> = Vec::new();
+    let mut first = true;
     for item in &app.items {
         let mut rendered = item.lines();
         while rendered.last().is_some_and(|l| line_width(l) == 0) {
@@ -695,8 +696,25 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         if rendered.is_empty() {
             continue;
         }
-        lines.extend(rendered);
-        lines.push(Line::raw(""));
+        // A user message opens a new turn: give it extra air above, and keep
+        // the assistant's reply indented under it so question and answer read
+        // as two columns instead of one flat wall.
+        let is_user = matches!(item, Item::User(_));
+        if !first {
+            lines.push(Line::raw(""));
+            if is_user {
+                lines.push(Line::raw(""));
+            }
+        }
+        first = false;
+        if is_user {
+            lines.extend(rendered);
+        } else {
+            for mut l in rendered {
+                l.spans.insert(0, Span::raw("  "));
+                lines.push(l);
+            }
+        }
     }
     let total: u16 = lines.iter().map(|l| rows(l, content_w)).sum();
     let view = content.height;
@@ -738,10 +756,12 @@ fn draw_input(f: &mut ratatui::Frame, app: &App, full: Rect) {
     };
     f.render_widget(para.block(block), area);
     if !running {
+        // Text starts after the border, the padding and the "❯ " glyph on the
+        // first row; wrapped continuation lines carry a two-space indent.
         let before = &app.input[..app.byte(app.cursor)];
         let last = before.rsplit('\n').next().unwrap_or("");
         let row = before.matches('\n').count() as u16;
-        let col = last.chars().count() as u16 + if row == 0 { 2 } else { 0 };
+        let col = last.chars().count() as u16 + if row == 0 { 0 } else { 2 };
         f.set_cursor_position((area.x + 4 + col, area.y + 1 + row));
     }
 }
