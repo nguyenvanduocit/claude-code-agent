@@ -441,7 +441,7 @@ enum ToolStatus {
 }
 
 impl Item {
-    fn lines(&self) -> Vec<Line<'static>> {
+    fn lines(&self, expand: bool) -> Vec<Line<'static>> {
         let dim = Style::new().fg(DIM);
         match self {
             Item::User(text) => prefixed("▌ ", text, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
@@ -456,20 +456,33 @@ impl Item {
                     ToolStatus::Ok => OKC,
                     ToolStatus::Error => ERRC,
                 };
-                let mut lines = vec![Line::from(vec![
+                let shown: Vec<&str> =
+                    result.iter().flat_map(|t| t.lines()).filter(|l| !l.trim().is_empty()).collect();
+                let marker = if shown.is_empty() {
+                    "  "
+                } else if expand {
+                    "▾ "
+                } else {
+                    "▸ "
+                };
+                let mut head = vec![
+                    Span::styled(marker, dim),
                     Span::styled("● ", Style::new().fg(bullet)),
                     Span::styled(name.clone(), Style::new().fg(TOOLC).add_modifier(Modifier::BOLD)),
                     Span::raw("  "),
                     Span::styled(summary.clone(), dim),
-                ])];
-                if let Some(text) = result {
+                ];
+                if !shown.is_empty() && !expand {
+                    head.push(Span::styled(format!("  ({} dòng)", shown.len()), dim));
+                }
+                let mut lines = vec![Line::from(head)];
+                if expand {
                     let body = if *status == ToolStatus::Error { Style::new().fg(ERRC) } else { dim };
-                    let shown: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-                    for l in shown.iter().take(8) {
-                        lines.push(Line::from(Span::styled(format!("    {}", truncate(l, 160)), body)));
+                    for l in shown.iter().take(40) {
+                        lines.push(Line::from(Span::styled(format!("    {}", truncate(l, 200)), body)));
                     }
-                    if shown.len() > 8 {
-                        lines.push(Line::from(Span::styled(format!("    … +{} dòng", shown.len() - 8), dim)));
+                    if shown.len() > 40 {
+                        lines.push(Line::from(Span::styled(format!("    … +{} dòng", shown.len() - 40), dim)));
                     }
                 }
                 lines
@@ -534,6 +547,16 @@ struct App {
     cost: f64,
     perm: Option<(CanUseToolRequest, oneshot::Sender<ToolDecision>)>,
     quit: bool,
+    expand_tools: bool,
+    subagents: Vec<Subagent>,
+}
+
+struct Subagent {
+    id: String,
+    title: String,
+    activity: Vec<String>,
+    text: String,
+    done: bool,
 }
 
 impl App {
@@ -596,6 +619,47 @@ impl App {
         self.follow = true;
     }
 
+    fn ensure_subagent(&mut self, id: String, title: String) -> usize {
+        if let Some(i) = self.subagents.iter().position(|s| s.id == id) {
+            return i;
+        }
+        self.subagents.push(Subagent { id, title, activity: Vec::new(), text: String::new(), done: false });
+        self.follow = true;
+        self.subagents.len() - 1
+    }
+
+    fn on_subagent(&mut self, parent: String, event: AgentEvent) {
+        let idx = self.ensure_subagent(parent, "agent".to_owned());
+        let sub = &mut self.subagents[idx];
+        match event {
+            AgentEvent::Text(t) => sub.text.push_str(&t),
+            AgentEvent::ToolUse { name, input, .. } if name != "SubagentHandback" => {
+                if !sub.text.trim().is_empty() {
+                    sub.activity.push(format!("“{}”", truncate(sub.text.trim(), 90)));
+                    sub.text.clear();
+                }
+                sub.activity.push(format!("● {name} {}", summary(&input, 70)));
+            }
+            AgentEvent::Done(_) => {
+                if !sub.text.trim().is_empty() {
+                    sub.activity.push(format!("“{}”", truncate(sub.text.trim(), 90)));
+                    sub.text.clear();
+                }
+                sub.done = true;
+            }
+            AgentEvent::Error(e) => {
+                sub.activity.push(format!("✗ {}", truncate(&e.message, 90)));
+                sub.done = true;
+            }
+            _ => {}
+        }
+        if sub.activity.len() > 14 {
+            let drop = sub.activity.len() - 14;
+            sub.activity.drain(0..drop);
+        }
+        self.follow = true;
+    }
+
     fn finish_tool(&mut self, id: &str, is_error: bool, preview: String) {
         for item in self.items.iter_mut().rev() {
             if let Item::Tool { id: tid, status, result, .. } = item {
@@ -622,15 +686,31 @@ impl App {
                 }
             },
             AgentEvent::Thinking(text) if !text.trim().is_empty() => self.push(Item::Thinking(text)),
-            AgentEvent::ToolUse { id, name, input, .. } => self.push(Item::Tool {
-                id,
-                name,
-                summary: summary(&input, 200),
-                status: ToolStatus::Running,
-                result: None,
-            }),
+            AgentEvent::ToolUse { id, name, input, .. } => {
+                if name == "Agent" || name == "Task" {
+                    self.ensure_subagent(id, summary(&input, 80));
+                } else {
+                    self.push(Item::Tool {
+                        id,
+                        name,
+                        summary: summary(&input, 200),
+                        status: ToolStatus::Running,
+                        result: None,
+                    });
+                }
+            }
             AgentEvent::ToolResult { tool_use_id, content, is_error, structured } => {
-                self.finish_tool(&tool_use_id, is_error, tool_preview(&content, &structured));
+                if let Some(sub) = self.subagents.iter_mut().find(|s| s.id == tool_use_id) {
+                    sub.done = true;
+                    let rep = tool_preview(&content, &structured);
+                    let rep = rep.trim();
+                    if !rep.is_empty() && !rep.contains("report was delivered") {
+                        sub.activity.push(format!("→ {}", truncate(rep, 240)));
+                    }
+                } else {
+                    self.finish_tool(&tool_use_id, is_error, tool_preview(&content, &structured));
+                }
+                self.follow = true;
             }
             AgentEvent::System { subtype, data } if subtype == "init" => {
                 if let Some(id) = data["session_id"].as_str() {
@@ -649,6 +729,9 @@ impl App {
                 self.push(Item::Note(note));
             }
             AgentEvent::Error(e) => self.push(Item::Error(format!("{}", e.message))),
+            AgentEvent::Subagent { parent_tool_use_id, event } => {
+                self.on_subagent(parent_tool_use_id, *event);
+            }
             AgentEvent::Compacted { trigger, .. } => self.push(Item::Note(format!("context compacted ({trigger})"))),
             _ => {}
         }
@@ -829,7 +912,14 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         Constraint::Length(1),
     ])
     .split(f.area());
-    draw_transcript(f, app, areas[0]);
+    let body = areas[0];
+    if f.area().width >= 100 && !app.subagents.is_empty() {
+        let cols = Layout::horizontal([Constraint::Min(1), Constraint::Length(44)]).split(body);
+        draw_transcript(f, app, cols[0]);
+        draw_sidebar(f, app, cols[1]);
+    } else {
+        draw_transcript(f, app, body);
+    }
     draw_input(f, app, areas[2]);
     draw_status(f, app, areas[3]);
     if app.perm.is_some() {
@@ -843,10 +933,11 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let (x, content_w) = column(area);
     let content = Rect { x, y: area.y + 1, width: content_w, height: area.height.saturating_sub(1) };
 
+    let expand = app.expand_tools;
     let mut lines: Vec<Line> = Vec::new();
     let mut first = true;
     for item in &app.items {
-        let mut rendered = item.lines();
+        let mut rendered = item.lines(expand);
         while rendered.last().is_some_and(|l| line_width(l) == 0) {
             rendered.pop();
         }
@@ -888,6 +979,35 @@ fn draw_transcript(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     }
     let para = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.scroll, 0));
     f.render_widget(para, content);
+}
+
+fn draw_sidebar(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let dim = Style::new().fg(DIM);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(BORDER))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(" Agents ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for sub in &app.subagents {
+        let (glyph, gcol) = if sub.done { ("✓", OKC) } else { ("▸", ACCENT) };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{glyph} "), Style::new().fg(gcol)),
+            Span::styled(truncate(&sub.title, 38), Style::new().fg(FG).add_modifier(Modifier::BOLD)),
+        ]));
+        for a in &sub.activity {
+            lines.push(Line::from(Span::styled(format!("  {a}"), dim)));
+        }
+        if !sub.text.trim().is_empty() {
+            lines.push(Line::from(Span::styled(format!("  {}", truncate(sub.text.trim(), 160)), dim)));
+        }
+        lines.push(Line::raw(""));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_input(f: &mut ratatui::Frame, app: &App, full: Rect) {
@@ -1054,6 +1174,8 @@ async fn run() -> Result<(), String> {
         cost: 0.0,
         perm: None,
         quit: false,
+        expand_tools: false,
+        subagents: Vec::new(),
         accounts,
         ui_tx: ui_tx.clone(),
         manager: AccountManager::new(SessionOptions::default()),
@@ -1150,6 +1272,7 @@ async fn handle_input(app: &mut App, ev: Event) {
                         app.cursor = 0;
                     }
                 }
+                KeyCode::Char('o') if ctrl => app.expand_tools = !app.expand_tools,
                 KeyCode::Esc => app.cancel(),
                 KeyCode::Enter if alt => app.insert('\n'),
                 KeyCode::Enter => {
