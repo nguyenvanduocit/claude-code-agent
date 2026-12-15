@@ -244,19 +244,36 @@ fn column(area: Rect) -> (u16, u16) {
 /// Not a full engine — enough that a streamed answer reads as prose, not source.
 fn markdown(text: &str) -> Vec<Line<'static>> {
     let base = Style::new().fg(FG);
+    let dim = Style::new().fg(DIM);
+    let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();
     let mut in_code = false;
-    for raw in text.split('\n') {
-        if raw.trim_start().starts_with("\u{60}\u{60}\u{60}") {
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i];
+        if raw.trim_start().starts_with("```") {
             in_code = !in_code;
+            i += 1;
             continue;
         }
         if in_code {
             out.push(Line::from(Span::styled(format!("  {raw}"), Style::new().fg(CODE_FG).bg(CODE_BG))));
+            i += 1;
+            continue;
+        }
+        if is_table_row(raw) && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+            let mut rows = vec![table_cells(raw)];
+            i += 2;
+            while i < lines.len() && is_table_row(lines[i]) && !is_table_sep(lines[i]) {
+                rows.push(table_cells(lines[i]));
+                i += 1;
+            }
+            render_table(&mut out, &rows, base, dim);
             continue;
         }
         if let Some(h) = raw.strip_prefix("### ").or_else(|| raw.strip_prefix("## ")).or_else(|| raw.strip_prefix("# ")) {
             out.push(Line::from(inline(h, Style::new().fg(HEAD).add_modifier(Modifier::BOLD))));
+            i += 1;
             continue;
         }
         let trimmed = raw.trim_start();
@@ -265,11 +282,69 @@ fn markdown(text: &str) -> Vec<Line<'static>> {
             let mut spans = vec![Span::styled(format!("{}• ", " ".repeat(indent)), Style::new().fg(ACCENT))];
             spans.extend(inline(rest, base));
             out.push(Line::from(spans));
+            i += 1;
             continue;
         }
         out.push(Line::from(inline(raw, base)));
+        i += 1;
     }
     out
+}
+
+/// A line that could be a GitHub-flavoured table row: it holds a pipe.
+fn is_table_row(raw: &str) -> bool {
+    let t = raw.trim();
+    t.contains('|') && t.len() > 1
+}
+
+/// The `|---|:--:|` separator under a table header.
+fn is_table_sep(raw: &str) -> bool {
+    let t = raw.trim();
+    t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// Split `| a | b |` into trimmed cell strings, dropping the outer empties.
+fn table_cells(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').map(|c| c.trim().to_owned()).collect()
+}
+
+/// Display width of a cell once **bold** and `code` markers are stripped.
+fn inline_width(s: &str) -> usize {
+    s.replace("**", "").replace('`', "").chars().count()
+}
+
+/// Render parsed rows as aligned columns: bold header, a dim rule, then body.
+fn render_table(out: &mut Vec<Line<'static>>, rows: &[Vec<String>], base: Style, dim: Style) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut width = vec![0usize; cols];
+    for r in rows {
+        for (c, cell) in r.iter().enumerate() {
+            width[c] = width[c].max(inline_width(cell));
+        }
+    }
+    for (ri, r) in rows.iter().enumerate() {
+        let style = if ri == 0 { base.add_modifier(Modifier::BOLD) } else { base };
+        let mut spans = Vec::new();
+        for c in 0..cols {
+            if c > 0 {
+                spans.push(Span::styled(" │ ", dim));
+            }
+            let cell = r.get(c).map(String::as_str).unwrap_or("");
+            spans.extend(inline(cell, style));
+            let pad = width[c].saturating_sub(inline_width(cell));
+            if pad > 0 && c + 1 < cols {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+        }
+        out.push(Line::from(spans));
+        if ri == 0 {
+            let rule: Vec<String> = width.iter().map(|w| "─".repeat(*w)).collect();
+            out.push(Line::from(Span::styled(rule.join("─┼─"), dim)));
+        }
+    }
 }
 
 /// Split one line into spans, styling `code` and **bold** runs.
