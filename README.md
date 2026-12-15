@@ -205,6 +205,26 @@ To get the answer as JSON, set `Initialize::json_schema`. The value arrives in `
 
 Claude sometimes starts a new turn by itself, for example when a background command finishes. `agent.watch()` streams every turn, including those (see `examples/watch.rs`).
 
+### Messages from other sessions
+
+Another Claude Code session on the machine can message yours (`SendMessage`), and Remote Control or a loop or schedule wakeup can start a turn the host did not ask for. `agent.watch()` reports each such prompt as `AgentEvent::IncomingPrompt` before its turn's events:
+
+```rust
+AgentEvent::IncomingPrompt(p) => match &p.peer {
+    Some(peer) => println!("{} ({:?}) says: {}", peer.from_name.as_deref().unwrap_or(&peer.from), peer.from_mode, peer.body),
+    None => println!("started by {:?}: {}", p.wakeup_source, p.content),
+},
+```
+
+`content` is the text the model sees, wrapped in the CLI's envelope and instructions; `peer.body` is what the sender wrote; `origin` keeps the frame's `origin` object. A prompt sent with `Agent::prompt` or `Session::send_prompt` is never an `IncomingPrompt`. A session in another permission mode gets the message held until its user approves; the CLI announces that as `AgentEvent::PeerMessageHold` (`state` `Held`, with `hold_id`, `cause` and `can_deliver`), and the host answers:
+
+```rust
+session.decide_held_peer_message(&hold_id, HoldDecision::Deliver, None).await?; // or HoldDecision::Drop
+session.set_peer_delivery(&PeerDelivery { shows_held_messages: Some(true), ..Default::default() }).await?;
+```
+
+The hold is later reported `Released` (an `IncomingPrompt` with the same uuid follows) or `Dropped`. A `prompt` stream carries no `PeerMessageHold`; it carries an `IncomingPrompt` only when the CLI merged that message into the stream's own turn. CLIs without the feature answer both requests with an error. The frames behind this are in `tests/fixtures/peer`.
+
 ### Message timestamps
 
 Pass `UserMessage::text("hello").with_timestamp("2026-11-20T07:03:32Z")` to `Agent::prompt_message`, `Session::send_prompt` or `Session::append`. On the matching `InboundMessage::User`, `created_at()` prefers the host time and falls back to the CLI time. JSONL recordings and replay preserve both `client_timestamp` and `timestamp`. The CLI manages the timestamps in its own transcript.

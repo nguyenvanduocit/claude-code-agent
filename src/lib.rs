@@ -122,6 +122,7 @@ pub mod mcp;
 #[cfg(feature = "multi-account")]
 pub mod multi_account;
 pub mod middleware;
+pub mod peer;
 pub mod pool;
 #[cfg(unix)]
 mod process_tree;
@@ -147,6 +148,10 @@ pub use mcp::{SdkMcpServer, SdkTool, ToolContent, ToolContext, ToolResult};
 /// `#[claude_tool]` — enable with the `macros` feature.
 #[cfg(feature = "macros")]
 pub use claude_code_agent_macros::claude_tool;
+pub use peer::{
+    AlwaysDeliver, DecisionOutcome, DecisionReply, DeliveryScope, HoldDecision, HoldState, IncomingPrompt, PeerDelivery,
+    PeerLane, PeerMessage, PeerMessageHold, RuleMadeIn, SessionRule,
+};
 pub use pool::{Checkout, PoolConfig, PooledSession, SessionPool};
 #[cfg(feature = "proxy")]
 pub use proxy::Proxy;

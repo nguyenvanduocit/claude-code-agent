@@ -70,7 +70,7 @@ Top-level `type`s (`protocol::InboundMessage`):
 | `compact_boundary` | line 15408 | Context-compaction checkpoint |
 | `model_fallback` | line 15898 | Model switched |
 | `model_refusal_no_fallback` | line 15892 | Model refused, no fallback |
-| `peer_message_hold` | line 15972 | Multi-session coordination |
+| `peer_message_hold` | line 15972 | Multi-session coordination; see [Peer messages](#peer-messages-high) |
 | `task_started`, `task_updated`, `task_notification`, `hook_started`, `hook_response` | — | Task and hook progress |
 
 ---
@@ -221,6 +221,44 @@ ends its stream. A prompt cancelled while queued gets neither: the CLI sends
 `command_lifecycle` with state `cancelled`, and the stream ends with
 `TurnErrorKind::Cancelled`. Dropping a stream before its end cancels its prompt
 (`cancel_async_message` if queued, otherwise `interrupt` for that prompt only).
+
+## Peer messages (HIGH)
+
+Checked live on Claude Code 2.1.347 (`tests/fixtures/peer`). The schema text in the
+2.1.337 binary said the replay echo has no `origin`; the live frame has one.
+
+- A message another session sends (`SendMessage`, over the CLI's socket; lane `socket`)
+  is echoed as a `user` frame with `isReplay: true`, `isSynthetic: true`, `uuid` = the
+  message's id, a string `content` holding the wrapped text, and
+  `origin: {kind:"peer", from, name, fromMode, body, msg_id, verifiedLocal, verifiedPeerPid}`.
+  The turn's `result` carries the same `origin`. The wrapped text is a preface, the
+  `<cross-session-message from= from-name= from-mode=>` envelope and trailing
+  instructions. `IncomingPrompt::peer` is read from `origin`, falling back to the envelope.
+- Sender and receiver in different permission modes: the CLI first sends
+  `system/peer_message_hold` with `state: held` (`cause: mode-mismatch`, `hold_id`,
+  `can_deliver`, `always_scope`, plus `session_class` and `verified_pid`). No
+  `command_lifecycle` is sent until it is let through. `decide_held_peer_message`
+  `deliver` answers `{outcome: delivered}`; the CLI then sends `peer_message_hold`
+  `released`, `command_lifecycle` `queued`, `started`, the echo, and the `result`.
+  `drop` answers `{outcome: denied}` and sends `peer_message_hold` `dropped` with
+  `outcome: denied`. An unknown `hold_id` answers `{outcome: gone}`.
+- Same mode: no hold. The frames are `command_lifecycle` `started` (no `queued`, the
+  session was idle), the echo and the `result`.
+- Every `command_lifecycle` for the message uses its `uuid` as `command_uuid`.
+- `set_peer_delivery` answers `{always_deliver: {session, account}}`.
+
+How the SDK classifies a prompt: the reader looks up each `isReplay` echo's `uuid` among
+the prompts the host has in flight, *before* the turn's `result` removes them, and sets
+`InboundUserMessage::host_sent`. Deciding later, from a subscriber, would race with the
+`result`. A prompt written with `Session::send` instead of `send_prompt` is not tracked and
+so counts as foreign.
+
+Prompt streams: `prompt()` still skips a foreign turn, so a prompt's stream is its own
+turn. Two changes keep it consistent: a `peer_message_hold` is never yielded (it is about
+the session and can arrive at any time; before, it surfaced as `AgentEvent::System` only
+when it fell inside the turn), and an `IncomingPrompt` is yielded when the CLI merged the
+message into the stream's own turn, because the model answers it there. `watch()` yields
+both.
 
 ## Lifecycle
 

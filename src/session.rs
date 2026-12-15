@@ -989,6 +989,34 @@ impl Session {
         self.control(&serde_json::json!({ "subtype": "interrupt" })).await.map(|_| ())
     }
 
+    /// Answer a peer message the CLI holds (`AgentEvent::PeerMessageHold`
+    /// with `state` `Held`): deliver it to the model or drop it. `always`
+    /// also makes a standing rule. A held message stays until decided or
+    /// until the CLI expires it; a hold already decided answers
+    /// `DecisionOutcome::Gone`.
+    ///
+    /// A CLI older than the feature answers with an unknown-subtype error.
+    /// Source: binary `decide_held_peer_message` schema, checked live on 2.1.347
+    pub async fn decide_held_peer_message(
+        &self,
+        hold_id: &str,
+        decision: crate::peer::HoldDecision,
+        always: Option<crate::peer::AlwaysDeliver>,
+    ) -> Result<crate::peer::DecisionReply> {
+        let reply = self.control(&crate::peer::decide_request(hold_id, decision, always)).await?;
+        Ok(crate::peer::DecisionReply::from_response(&reply))
+    }
+
+    /// Set how the CLI treats messages from other sessions: whether it tells
+    /// the host about held ones, and standing "always deliver" rules. Returns
+    /// the rules in force (`{"session":…,"account":bool}`). A CLI older than
+    /// the feature answers with an unknown-subtype error.
+    /// Source: binary `set_peer_delivery` schema, checked live on 2.1.347
+    pub async fn set_peer_delivery(&self, settings: &crate::peer::PeerDelivery) -> Result<serde_json::Value> {
+        let reply = self.control(&settings.request()).await?;
+        Ok(reply.get("always_deliver").cloned().unwrap_or(serde_json::Value::Null))
+    }
+
     /// Interrupt the running turn and cancel every queued prompt.
     /// Source: binary interrupt schema (`cancel_queued`)
     pub async fn interrupt_all(&self) -> Result<()> {
@@ -1941,6 +1969,10 @@ impl PromptsInFlight {
         lock(&self.0).iter().find(|p| p.uuid.eq_ignore_ascii_case(uuid))?.timestamp.clone()
     }
 
+    fn contains(&self, uuid: &str) -> bool {
+        lock(&self.0).iter().any(|p| p.uuid.eq_ignore_ascii_case(uuid))
+    }
+
     fn remove(&self, uuid: &str) {
         lock(&self.0).retain(|p| !p.uuid.eq_ignore_ascii_case(uuid));
     }
@@ -2345,6 +2377,9 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
         }
         let mut frame = parse_frame(&line);
         let mut line = line;
+        if let InboundMessage::User(user) = &mut frame {
+            user.host_sent = user.uuid.as_deref().is_some_and(|id| prompts.contains(id));
+        }
         if let InboundMessage::User(user) = &mut frame
             && let Some(timestamp) = user.uuid.as_deref().and_then(|id| prompts.timestamp(id))
         {

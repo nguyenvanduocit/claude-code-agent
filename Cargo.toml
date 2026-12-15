@@ -70,6 +70,10 @@ required-features = ["macros"]
 name = "fake_cli"
 harness = false
 
+[[test]]
+name = "peer_messages"
+harness = false
+
 [[example]]
 name = "multi_account"
 required-features = ["multi-account"]

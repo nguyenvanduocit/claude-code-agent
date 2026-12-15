@@ -1017,6 +1017,19 @@ pub struct InboundUserMessage {
     /// beside the text sent to the model.
     #[serde(default)]
     pub tool_use_result: Option<serde_json::Value>,
+    /// Who made the prompt, on an echo of one the host did not send:
+    /// `{"kind":"peer","from":…,"name":…,"fromMode":…,"body":…,"msg_id":…}`
+    /// for a message from another session.
+    #[serde(default)]
+    pub origin: Option<serde_json::Value>,
+    /// `loop_wakeup` or `schedule_wakeup`, on the echo of a prompt a wakeup ran.
+    #[serde(default)]
+    pub wakeup_source: Option<String>,
+    /// Set by the session, not the CLI: the host sent this prompt (it is in
+    /// flight from `Agent::prompt` or `Session::send_prompt`). Decided as the
+    /// frame is read, before its turn's `result` clears the prompt.
+    #[serde(skip)]
+    pub host_sent: bool,
 }
 
 /// Body of an inbound `user` frame.
@@ -1047,6 +1060,22 @@ impl InboundUserMessage {
     #[must_use]
     pub fn created_at(&self) -> Option<&str> {
         self.client_timestamp.as_deref().or(self.timestamp.as_deref())
+    }
+
+    /// The message's text: the string content, or the `text` blocks joined
+    /// by newlines.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self.message.as_ref().map(|m| &m.content) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
     }
 
     /// The `tool_result` blocks of this frame.

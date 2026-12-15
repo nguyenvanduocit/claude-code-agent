@@ -11,6 +11,7 @@ use crate::protocol::{
     AssistantBlock, BackgroundTask, InboundMessage, InboundUserMessage, ResultMessage, TurnErrorKind,
     UserMessage,
 };
+use crate::peer::{IncomingPrompt, PeerMessageHold};
 use crate::session::{Session, SessionError};
 
 // ─── Event stream ─────────────────────────────────────────────────────────────
@@ -78,6 +79,18 @@ pub enum AgentEvent {
         /// Context tokens after compaction.
         post_tokens: Option<u64>,
     },
+    /// A prompt the host did not send began a turn: a message from another
+    /// Claude Code session, a Remote Control prompt or a wakeup. Carries
+    /// the sender when another session wrote it. Never produced for a
+    /// prompt sent through this SDK. A `watch` stream yields it before the
+    /// turn's events; a `prompt` stream yields it only when the CLI merged
+    /// that prompt into the stream's own turn.
+    IncomingPrompt(IncomingPrompt),
+    /// The CLI held, released or dropped a peer message
+    /// (`system`/`peer_message_hold`). Session-level, not part of a turn:
+    /// only `watch` streams carry it. Answer a held one with
+    /// `Session::decide_held_peer_message`.
+    PeerMessageHold(PeerMessageHold),
     /// Any other `system` frame (`init`, `api_retry`, `task_started`,
     /// `hook_response`, `permission_denied`, `status`, …), verbatim.
     System {
@@ -308,6 +321,14 @@ impl Agent {
         message: UserMessage,
         mut convert: impl FnMut(&InboundMessage, bool) -> Vec<AgentEvent> + Send + 'static,
     ) -> Result<AgentStream, AgentError> {
+        // A hold is about the session, not about this turn, and arrives at
+        // any time: leave it to `watch`, so what a prompt stream yields does
+        // not depend on when a peer wrote.
+        let mut convert = move |msg: &InboundMessage, partial: bool| {
+            let mut events = convert(msg, partial);
+            events.retain(|e| !matches!(e, AgentEvent::PeerMessageHold(_)));
+            events
+        };
         // Subscribe before sending so no frame of this turn is missed.
         let rx = self.session.subscribe();
         let uuid = message.uuid.clone();
@@ -399,6 +420,9 @@ impl Agent {
                         {
                             held.clear();
                             foreign = true;
+                            // Kept in case our prompt was merged into this
+                            // turn: then `IncomingPrompt` is part of it.
+                            held.push(msg);
                             continue;
                         }
                         _ => {
@@ -541,7 +565,10 @@ fn to_events(msg: &InboundMessage, partial: bool) -> Vec<AgentEvent> {
             in_thread(a.parent_tool_use_id.as_deref(), events.collect())
         }
 
-        InboundMessage::User(u) => in_thread(u.parent_tool_use_id.as_deref(), tool_results(u)),
+        InboundMessage::User(u) => {
+            let incoming = IncomingPrompt::from_frame(u).map(AgentEvent::IncomingPrompt);
+            incoming.into_iter().chain(in_thread(u.parent_tool_use_id.as_deref(), tool_results(u))).collect()
+        }
 
         InboundMessage::StreamEvent(se) if se.parent_tool_use_id.is_none() => {
             let delta = se.event.get("delta");
@@ -554,6 +581,7 @@ fn to_events(msg: &InboundMessage, partial: bool) -> Vec<AgentEvent> {
         }
 
         InboundMessage::System(s) => match s.subtype.as_str() {
+            "peer_message_hold" => PeerMessageHold::from_frame(s).map(AgentEvent::PeerMessageHold).into_iter().collect(),
             "background_tasks_changed" => {
                 let tasks = s.extra.get("tasks").cloned().unwrap_or_default();
                 match serde_json::from_value::<Vec<BackgroundTask>>(tasks) {

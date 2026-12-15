@@ -16,6 +16,11 @@ fn show(prefix: &str, ev: &AgentEvent) {
         }
         AgentEvent::Subagent { parent_tool_use_id, event } => show(&format!("{prefix}[sub {parent_tool_use_id}] "), event),
         AgentEvent::Text(t) => println!("{prefix}{t}"),
+        AgentEvent::IncomingPrompt(p) => match &p.peer {
+            Some(peer) => println!("{prefix}[peer {}] {}", peer.from_name.as_deref().unwrap_or(&peer.from), peer.body),
+            None => println!("{prefix}[incoming] {}", p.content),
+        },
+        AgentEvent::PeerMessageHold(h) => println!("{prefix}[hold] {:?} from {}", h.state, h.from),
         AgentEvent::Done(r) => println!("{prefix}[done] origin={:?}", r.origin),
         AgentEvent::Error(e) => println!("{prefix}[error] {e}"),
         _ => {}
