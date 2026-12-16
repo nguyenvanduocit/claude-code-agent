@@ -145,6 +145,9 @@ pub struct TurnResult {
     /// Set when the CLI started the turn itself (e.g. after a background
     /// task finished); `None` for prompted turns.
     pub origin: Option<serde_json::Value>,
+    /// The prompts (`UserMessage::uuid`) this turn answered: several when the
+    /// CLI merged prompts sent during a turn; empty for a turn the CLI started itself.
+    pub user_message_uuids: Vec<String>,
 }
 
 impl TurnResult {
@@ -182,6 +185,7 @@ impl From<&ResultMessage> for TurnResult {
             terminal_reason: r.terminal_reason.clone(),
             permission_denials: r.permission_denials.clone(),
             origin: r.origin.clone(),
+            user_message_uuids: r.user_message_uuids.clone(),
         }
     }
 }
