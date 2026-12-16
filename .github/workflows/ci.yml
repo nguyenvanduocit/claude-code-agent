@@ -20,6 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: python3 -I scripts/test_cli_parity.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

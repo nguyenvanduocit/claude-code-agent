@@ -122,13 +122,15 @@ def covered(src, name):
     return f'"{name}"' in src or re.search(rf"\bpub {re.escape(snake(name))}\b", src) is not None
 
 
-def rust_block(src, header):
-    match = re.search(rf"^{header}[^\n]*\{{(.*?)^\}}", src, re.M | re.S)
-    return match[1] if match else ""
+def rust_blocks(src, header):
+    blocks = re.findall(rf"^{header}[^\n]*\{{(.*?)^\}}", src, re.M | re.S)
+    return "\n".join(blocks)
 
 
 def session_method(src, name):
-    match = re.search(rf"^    (?:pub(?:\(crate\))? )?async fn {name}\(.*?^    \}}", src, re.M | re.S)
+    # Session has multiple impls, and Simulator also defines connect.
+    method = re.compile(rf"^    (?:pub(?:\(crate\))? )?(?:async )?fn {name}\(.*?^    \}}", re.M | re.S)
+    match = method.search(rust_blocks(src, "impl Session "))
     return match[0] if match else ""
 
 
@@ -138,7 +140,7 @@ def request_covered(src, owner, field):
             handshake = session_method(src, "connect")
             return ('"--initialize-fields=settings"' in session_method(src, "spawn_with_settings_delivery")
                     and re.search(r'body\["settings"\]\s*=', handshake) is not None)
-        return covered(rust_block(src, "pub struct Initialize "), field)
+        return covered(rust_blocks(src, "pub struct Initialize "), field)
     if owner == "update_settings":
         return covered(session_method(src, "update_settings_for") or session_method(src, "update_settings"), field)
     return covered(src, field)
@@ -159,7 +161,7 @@ def contract_gaps(declarations, src):
     sources = literals(field_type("SDKControlUpdateSettingsRequest", "source"))
     if not sources:
         sys.exit("Cannot read update_settings.source alternatives")
-    variants = re.findall(r"^    (\w+),", rust_block(src, "pub enum SettingsSource "), re.M)
+    variants = re.findall(r"^    (\w+),", rust_blocks(src, "pub enum SettingsSource "), re.M)
     supported = {v[0].lower() + v[1:] for v in variants}
     writer = session_method(src, "update_settings_for") or session_method(src, "update_settings")
     if "source: SettingsSource" not in writer:
@@ -169,20 +171,20 @@ def contract_gaps(declarations, src):
             yield f"update_settings.source={source}"
 
     if field_type("SDKControlInitializeResponse", "settings_applied"):
-        if ('get("settings_applied")' not in rust_block(src, "impl Session ")
+        if ('get("settings_applied")' not in session_method(src, "settings_applied")
                 or "session.settings_applied()" not in session_method(src, "connect")):
             yield "initialize.response.settings_applied"
     if field_type("SDKControlPermissionRequest", "non_blocking"):
-        if 'get("non_blocking")' not in rust_block(src, "impl CanUseToolRequest "):
+        if 'get("non_blocking")' not in rust_blocks(src, "impl CanUseToolRequest "):
             yield "can_use_tool.non_blocking"
     reasons = field_type("SDKPermissionDenial", "auto_mode_unchecked")
     for reason in literals(reasons):
-        if f'"{reason}"' not in rust_block(src, r"impl<'a> UncheckedReason<'a> "):
+        if f'"{reason}"' not in rust_blocks(src, r"impl<'a> UncheckedReason<'a> "):
             yield f"permission_denials.auto_mode_unchecked={reason}"
     terminal = re.search(r"^export declare type TerminalReason = (.*);", declarations, re.M)
     if terminal and "five_hour_line_reached" in literals(terminal[1]):
         for owner in ("ResultMessage", "TurnResult"):
-            if '"five_hour_line_reached"' not in rust_block(src, f"impl {owner} "):
+            if '"five_hour_line_reached"' not in rust_blocks(src, f"impl {owner} "):
                 yield f"{owner}.terminal_reason=five_hour_line_reached"
 
 
@@ -220,7 +222,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk-types", type=pathlib.Path, help="sdk.d.ts from the matching official Agent SDK release")
     args = parser.parse_args()
-    src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.rs"))
+    src = "\n".join(p.read_text() for p in sorted((ROOT / "src").rglob("*.rs")))
     skip = ignored()
     help_text = subprocess.run(["claude", "--help"], capture_output=True, text=True).stdout
     flags = sorted(set(re.findall(r"^  (?:-\w, )?(--[a-zA-Z][a-zA-Z0-9-]*)", help_text, re.M)))
