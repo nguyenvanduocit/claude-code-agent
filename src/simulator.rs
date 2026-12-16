@@ -225,8 +225,7 @@ pub enum Fault {
     Hang,
     /// Stop answering and stop reading stdin, as a wedged CLI does: the
     /// pipe fills, and only a signal ends the process. In process
-    /// ([`Simulator::connect`]) nothing can signal it, so `close()` runs
-    /// through its grace periods.
+    /// ([`Simulator::connect`]) the signal `close()` sends ends its task.
     Stall,
     /// Exit at once with this code, without a `result`.
     Exit(i32),
@@ -349,12 +348,14 @@ impl Simulator {
         let (cli_in, cli_out) = tokio::io::split(cli);
         let sim = self.clone();
         let task = tokio::spawn(async move { sim.serve(cli_in, cli_out).await });
+        let abort = task.abort_handle();
         let transport = Transport {
             stdin: Box::new(host_in),
             stdout: Box::new(host_out),
             exit: Box::pin(async move { task.await.ok() }),
             stderr_tail: Box::pin(async { String::new() }),
             pgid: None,
+            task: Some(abort),
             #[cfg(unix)]
             marker: None,
             #[cfg(windows)]

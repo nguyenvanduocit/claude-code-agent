@@ -190,6 +190,7 @@ async fn connect_recording_with(recording: Recording, opts: SessionOptions, how:
     let (host, cli) = tokio::io::duplex(1 << 16);
     let (host_out, host_in) = tokio::io::split(host);
     let fake = tokio::spawn(fake_cli(cli, recording, how));
+    let abort = fake.abort_handle();
     let exit = Box::pin(async move { fake.await.ok().map(|()| 0) });
     let stderr_tail = Box::pin(async { String::new() });
     let transport =
@@ -199,6 +200,7 @@ async fn connect_recording_with(recording: Recording, opts: SessionOptions, how:
             exit,
             stderr_tail,
             pgid: None,
+            task: Some(abort),
             #[cfg(unix)]
             marker: None,
             #[cfg(windows)]

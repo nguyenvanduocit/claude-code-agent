@@ -148,7 +148,7 @@ Set these in `SessionOptions` before spawning:
 | `resume`, `fork_session`, `continue_conversation` | Continue an earlier conversation |
 | `cwd`, `env`, `settings`, `setting_sources` | Working folder, environment and Claude Code settings |
 | `persist_session: false` | Don't save the conversation to disk |
-| `include_partial: true` | Receive text as it is typed, in small pieces |
+| `include_partial: true` | Also receive text and thinking as they are written, as `TextDelta`/`ThinkingDelta` pieces before each whole block |
 | `extra_args` | Any other `claude` flag |
 
 Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`.
@@ -448,7 +448,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Use `manager.prompt(text)` for independent requests. Keep a `Conversation` for follow-ups. It holds a live CLI until dropped, expired or shut down. `chat.switch_to("b").await?` changes accounts explicitly. The SDK writes an `update_environment_variables` frame to stdin and waits for a matching successful `control_response` before sending another prompt. This requires CLI support. If the acknowledgement fails, start a new conversation.
+Use `manager.prompt(text)` for independent requests. Keep a `Conversation` for follow-ups. It holds a live CLI until dropped, expired or shut down. `chat.switch_to("b").await?` changes accounts explicitly. The SDK writes an `update_environment_variables` frame to stdin and waits for a matching successful `control_response` before sending another prompt. This requires CLI support. If the acknowledgement fails, start a new conversation. A host that runs its own `Session` can call `session.switch_account(token).await?` for the same in-place switch.
 
 Set `AccountConfig::max_live_sessions` before registration to cap each pool's children, including probes and idle conversations. The default is the larger of four and the initial concurrency. A switch keeps the original pool slot until the conversation ends. `set_limits` adjusts active attempts and FIFO capacity independently. A full pool returns `Error::SessionLimit`. Drop unused conversations to release their slots before removing the account. Set `AccountConfig::idle_timeout` to expire parked conversations automatically. Expiry is off by default. An expired handle returns `Error::Interrupted` so the caller can explicitly start a new conversation.
 

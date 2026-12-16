@@ -554,6 +554,9 @@ pub(crate) struct Transport {
     /// Unix: process group of the CLI and everything it started (Bash
     /// tools, …). Windows: the CLI's pid, root of its process tree.
     pub(crate) pgid: Option<i32>,
+    /// A CLI running in this process (the simulator, a replay): aborting
+    /// its task is what a signal is to a process.
+    pub(crate) task: Option<tokio::task::AbortHandle>,
     #[cfg(unix)]
     pub(crate) marker: Option<crate::process_tree::SessionMarker>,
     /// Windows: a job holding the CLI and every process it starts.
@@ -606,6 +609,7 @@ struct SessionInner {
     state: watch::Sender<SessionState>,
     exit: watch::Receiver<Option<ExitInfo>>,
     pgid: Option<i32>,
+    task: Option<tokio::task::AbortHandle>,
     #[cfg(unix)]
     marker: std::sync::Mutex<Option<crate::process_tree::SessionMarker>>,
     include_partial: bool,
@@ -781,6 +785,7 @@ impl Session {
             exit,
             stderr_tail,
             pgid,
+            task: None,
             #[cfg(unix)]
             marker,
             #[cfg(windows)]
@@ -813,6 +818,7 @@ impl Session {
             exit: Box::pin(exit),
             stderr_tail: Box::pin(async { String::new() }),
             pgid: None,
+            task: None,
             #[cfg(unix)]
             marker: None,
             #[cfg(windows)]
@@ -836,6 +842,7 @@ impl Session {
             exit: exit_fut,
             stderr_tail,
             pgid,
+            task,
             #[cfg(unix)]
             marker,
             #[cfg(windows)]
@@ -907,6 +914,7 @@ impl Session {
             state,
             exit: exit_rx,
             pgid,
+            task,
             #[cfg(unix)]
             marker: std::sync::Mutex::new(marker),
             include_partial: opts.include_partial,
@@ -1723,6 +1731,9 @@ impl Session {
             if job.is_none() && exit.is_none() {
                 let pid = self.0.pgid;
                 blocking(move || kill_tree(pid)).await;
+                if let Some(task) = &self.0.task {
+                    task.abort();
+                }
             }
             drop(job);
             if exit.is_none() {
@@ -1749,6 +1760,8 @@ impl Session {
     fn signal_group(&self, signal: nix::sys::signal::Signal) {
         if let Some(pgid) = self.0.pgid {
             let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal);
+        } else if let Some(task) = &self.0.task {
+            task.abort();
         }
     }
 
@@ -1771,9 +1784,12 @@ impl Session {
         self.exchange(&request_id, subtype, timeout, &envelope).await
     }
 
+    /// Move the running CLI to another account's OAuth token in place: no restart, the conversation
+    /// and its process stay. Returns once the CLI acknowledges the update; on an error, assume the old
+    /// token is still in use and restart the session to change accounts.
     // A top-level stream-json frame with a regular control_response acknowledgement.
     #[cfg(feature = "multi-account")]
-    pub(crate) async fn switch_account(&self, token: &str) -> Result<()> {
+    pub async fn switch_account(&self, token: &str) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         let frame = serde_json::json!({
             "type": "update_environment_variables", "request_id": id,
