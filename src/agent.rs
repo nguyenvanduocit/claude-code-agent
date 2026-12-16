@@ -19,10 +19,16 @@ use crate::session::{Session, SessionError};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AgentEvent {
-    /// A text delta (requires --include-partial-messages OR full assistant message).
+    /// A complete text block.
     Text(String),
     /// A complete thinking block.
     Thinking(String),
+    /// A piece of the main thread's text block as it is written
+    /// (`SessionOptions::include_partial`). The complete block follows as `Text`.
+    TextDelta(String),
+    /// A piece of the main thread's thinking block as it is written
+    /// (`SessionOptions::include_partial`). The complete block follows as `Thinking`.
+    ThinkingDelta(String),
     /// Encrypted thinking, opaque to the host.
     RedactedThinking(String),
     /// A tool call: one the CLI runs, or one the API runs itself
@@ -272,7 +278,7 @@ impl Agent {
     #[cfg(feature = "multi-account")]
     pub(crate) async fn managed_prompt(&self, text: &str) -> Result<AgentStream, AgentError> {
         let mut active = false;
-        self.stream_prompt(UserMessage::text(text), move |msg, _| {
+        self.stream_prompt(UserMessage::text(text), move |msg| {
             if let InboundMessage::Assistant(a) = msg
                 && a.parent_tool_use_id.is_none()
                 && let Some(kind @ ("rate_limit" | "authentication_failed")) = a.error.as_ref().and_then(|v| v.as_str())
@@ -289,8 +295,8 @@ impl Agent {
                 ) || s.event.get("delta").is_some() => {}
                 InboundMessage::User(u) if u.message.as_ref().and_then(|m| m.content.as_array())
                     .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")) => {}
-                InboundMessage::Result(_) => return to_events(msg, false),
-                InboundMessage::Other(v) if v["type"] == "rate_limit_event" => return to_events(msg, false),
+                InboundMessage::Result(_) => return to_events(msg),
+                InboundMessage::Other(v) if v["type"] == "rate_limit_event" => return to_events(msg),
                 _ => return vec![],
             }
             // The retry decision needs only the first activity marker.
@@ -305,15 +311,12 @@ impl Agent {
     async fn stream_prompt(
         &self,
         message: UserMessage,
-        mut convert: impl FnMut(&InboundMessage, bool) -> Vec<AgentEvent> + Send + 'static,
+        mut convert: impl FnMut(&InboundMessage) -> Vec<AgentEvent> + Send + 'static,
     ) -> Result<AgentStream, AgentError> {
         // Subscribe before sending so no frame of this turn is missed.
         let rx = self.session.subscribe();
         let uuid = message.uuid.clone();
         self.session.send_prompt(&message).await?;
-        // With partial messages on, text already streamed as deltas; the
-        // complete assistant message would repeat it.
-        let partial = self.session.include_partial();
         // Lives as long as the stream: its duration is the turn's duration.
         let span = tracing::info_span!(
             "claude.turn",
@@ -370,7 +373,7 @@ impl Agent {
                         InboundMessage::User(u) if u.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uuid)) => {
                             started = true;
                             for m in held.drain(..) {
-                                for ev in convert(&m, partial) {
+                                for ev in convert(&m) {
                                     yield ev;
                                 }
                             }
@@ -380,7 +383,7 @@ impl Agent {
                         InboundMessage::Result(r) if r.answers(&uuid) => {
                             started = true;
                             for m in held.drain(..) {
-                                for ev in convert(&m, partial) {
+                                for ev in convert(&m) {
                                     yield ev;
                                 }
                             }
@@ -422,7 +425,7 @@ impl Agent {
                     if !r.is_success() { span.record("error", r.subtype.as_str()); }
                 }
                 let done = matches!(msg.as_ref(), InboundMessage::Result(_));
-                let events = convert(&msg, partial);
+                let events = convert(&msg);
                 drop(msg);
                 if done {
                     release(&mut rx, &mut guard);
@@ -446,10 +449,9 @@ impl Agent {
     /// polled, so poll it or drop it.
     pub fn watch(&self) -> AgentStream {
         let mut rx = self.session.subscribe();
-        let partial = self.session.include_partial();
         Box::pin(async_stream::stream! {
             while let Some(msg) = rx.recv().await {
-                for ev in to_events(&msg, partial) {
+                for ev in to_events(&msg) {
                     yield ev;
                 }
             }
@@ -503,19 +505,16 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// The `AgentEvents` one frame produces. `partial`: text arrives as stream
-/// deltas, so complete main-thread text is skipped. Frames of subagents
-/// (`parent_tool_use_id` set) are wrapped in `AgentEvent::Subagent`; their
-/// text comes from complete messages only.
-fn to_events(msg: &InboundMessage, partial: bool) -> Vec<AgentEvent> {
+/// The `AgentEvents` one frame produces. Text and thinking come whole from
+/// assistant messages; with partial messages on, the main thread's also come
+/// piece by piece before. Frames of subagents (`parent_tool_use_id` set) are
+/// wrapped in `AgentEvent::Subagent`; their text comes from complete messages only.
+fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
     match msg {
         InboundMessage::Assistant(a) => {
-            let sub = a.parent_tool_use_id.is_some();
             let events = a.message.content.iter().filter_map(|block| match block {
-                AssistantBlock::Text { text } if sub || !partial => Some(AgentEvent::Text(text.clone())),
-                AssistantBlock::Thinking { thinking } if sub || !partial => {
-                    Some(AgentEvent::Thinking(thinking.clone()))
-                }
+                AssistantBlock::Text { text } => Some(AgentEvent::Text(text.clone())),
+                AssistantBlock::Thinking { thinking } => Some(AgentEvent::Thinking(thinking.clone())),
                 AssistantBlock::RedactedThinking { data } => Some(AgentEvent::RedactedThinking(data.clone())),
                 AssistantBlock::ToolUse { id, name, input } => Some(AgentEvent::ToolUse {
                     id: id.clone(),
@@ -546,9 +545,9 @@ fn to_events(msg: &InboundMessage, partial: bool) -> Vec<AgentEvent> {
             let delta = se.event.get("delta");
             let text = delta.and_then(|d| d.get("text")).and_then(|t| t.as_str());
             let thinking = delta.and_then(|d| d.get("thinking")).and_then(|t| t.as_str());
-            text.map(|t| AgentEvent::Text(t.to_string()))
+            text.map(|t| AgentEvent::TextDelta(t.to_string()))
                 .into_iter()
-                .chain(thinking.map(|t| AgentEvent::Thinking(t.to_string())))
+                .chain(thinking.map(|t| AgentEvent::ThinkingDelta(t.to_string())))
                 .collect()
         }
 

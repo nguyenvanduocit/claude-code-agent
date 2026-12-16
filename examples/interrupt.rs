@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
     let mut interrupted = false;
     while let Some(ev) = stream.next().await {
         match ev {
-            AgentEvent::Text(t) => {
+            AgentEvent::TextDelta(t) => {
                 chars += t.len();
                 print!("{t}");
                 if chars > 300 && !interrupted {

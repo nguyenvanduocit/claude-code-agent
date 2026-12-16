@@ -148,7 +148,7 @@ Set these in `SessionOptions` before spawning:
 | `resume`, `fork_session`, `continue_conversation` | Continue an earlier conversation |
 | `cwd`, `env`, `settings`, `setting_sources` | Working folder, environment and Claude Code settings |
 | `persist_session: false` | Don't save the conversation to disk |
-| `include_partial: true` | Receive text as it is typed, in small pieces |
+| `include_partial: true` | Also receive text and thinking as they are written, as `TextDelta`/`ThinkingDelta` pieces before each whole block |
 | `extra_args` | Any other `claude` flag |
 
 Change them mid-session with `set_model`, `set_effort` and `set_permission_mode`.

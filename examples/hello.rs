@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(event) = stream.next().await {
         match event {
-            AgentEvent::Text(t) => print!("{}", t),
+            AgentEvent::TextDelta(t) => print!("{}", t),
             AgentEvent::Done(r) => {
                 println!();
                 eprintln!(
