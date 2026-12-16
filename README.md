@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.17.0"
+claude-code-agent = "0.17.1"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -737,8 +737,8 @@ Remove the `code_mode` option and any binary patch or version error handling. Us
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.17.0 -m v0.17.0
-git push origin v0.17.0
+git tag -a v0.17.1 -m v0.17.1
+git push origin v0.17.1
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
