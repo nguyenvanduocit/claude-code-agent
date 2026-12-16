@@ -122,24 +122,46 @@ fn snapshot_from_os() -> Vec<Proc> {
         .collect()
 }
 
+/// The environment variable launchd sets to the name of the job a process runs in; `0` outside any job.
+const LAUNCHD_JOB: &str = "XPC_SERVICE_NAME";
+
+/// Whether launchd started the process as a job of its own: its job is neither `0` nor the CLI's. An app `open`
+/// launches is one (LaunchServices gives it the job `application.<bundle id>.…`), and it carries the marker too,
+/// because LaunchServices copies the caller's environment; the CLI never started it, so it is no orphan of the session.
+fn own_launchd_job(environ: &[std::ffi::OsString], cli_job: Option<&std::ffi::OsStr>) -> bool {
+    let prefix = format!("{LAUNCHD_JOB}=");
+    environ.iter().filter_map(|kv| kv.to_str()?.strip_prefix(prefix.as_str())).any(|job| {
+        job != "0" && cli_job.is_none_or(|cli| cli != job)
+    })
+}
+
 /// An inherited nonce keeps reparented children identifiable without guessing
 /// from process names. Never log the marker or a process's environment.
 pub(crate) struct SessionMarker {
     #[cfg(target_os = "macos")]
     shell: Option<ShellMarker>,
     entry: std::ffi::OsString,
+    /// The launchd job the CLI runs in (`XPC_SERVICE_NAME`), as it was started.
+    cli_job: Option<std::ffi::OsString>,
     started: u64,
 }
 
 impl SessionMarker {
-    pub(crate) fn install(cmd: &mut tokio::process::Command, _opts: &crate::SessionOptions) -> std::io::Result<Self> {
+    pub(crate) fn install(cmd: &mut tokio::process::Command, opts: &crate::SessionOptions) -> std::io::Result<Self> {
         const KEY: &str = "CLAUDE_CODE_AGENT_PROCESS_SCOPE";
         let nonce = uuid::Uuid::new_v4();
         cmd.env(KEY, nonce.to_string());
+        // What the CLI gets: an explicit value (or removal), else the host's own unless the environment is cleared.
+        let cli_job = match cmd.as_std().get_envs().find(|(key, _)| *key == LAUNCHD_JOB) {
+            Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+            None if opts.clear_env => None,
+            None => std::env::var_os(LAUNCHD_JOB),
+        };
         Ok(Self {
             #[cfg(target_os = "macos")]
-            shell: if _opts.track_shell_children { Some(ShellMarker::install(cmd, _opts)?) } else { None },
+            shell: if opts.track_shell_children { Some(ShellMarker::install(cmd, opts)?) } else { None },
             entry: format!("{KEY}={nonce}").into(),
+            cli_job,
             started: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -199,6 +221,7 @@ impl SessionMarker {
         for pid in candidates {
             if let Some(process) = sys.process(pid)
                 && process.environ().contains(&self.entry)
+                && !own_launchd_job(process.environ(), self.cli_job.as_deref())
                 && let Ok(raw) = i32::try_from(pid.as_u32())
             {
                 found |= nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), signal).is_ok();
