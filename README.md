@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.16.0"
+claude-code-agent = "0.17.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -718,6 +718,10 @@ Point the harness's executable path at `target/debug/claude-sim` (`SessionOption
 
 Runnable programs are in `examples/`. Run `cargo test --test integration_test native_session_controls -- --ignored` to exercise an installed CLI against a local model fixture without an account.
 
+## Migration from 0.16.0
+
+With `include_partial: true`, `Text` and `Thinking` now always carry whole blocks, and the pieces written before them arrive as the new `TextDelta` and `ThinkingDelta`; render deltas as a draft and replace it with the whole block. `TurnResult` gained `user_message_uuids`, the prompts (`UserMessage::uuid`) a turn answered, so a host can tell which of its prompts a `result` ends. `Session::switch_account` switches a host's own `Session` to another account in place. `AgentEvent` and `TurnResult` are `non_exhaustive`, so existing matches keep compiling.
+
 ## Migration from 0.15.0
 
 `AgentEvent` gained `IncomingPrompt` and `PeerMessageHold` (it is `non_exhaustive`, so a `_` arm already covers them). A `peer_message_hold` frame is now `AgentEvent::PeerMessageHold` instead of `AgentEvent::System`, and a `prompt` stream no longer yields it. A prompt written with `Session::send` instead of `send_prompt` is not tracked and shows up in `watch()` as an `IncomingPrompt`. `SessionOptions` gained `messaging_socket_path`; build it with `..Default::default()`.
@@ -733,8 +737,8 @@ Remove the `code_mode` option and any binary patch or version error handling. Us
 Release: bump `version` in both `Cargo.toml` files (and the dependency on `claude-code-agent-macros`), push to `main`, then push the matching tag:
 
 ```sh
-git tag -a v0.16.0 -m v0.16.0
-git push origin v0.16.0
+git tag -a v0.17.0 -m v0.17.0
+git push origin v0.17.0
 ```
 
 `.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
