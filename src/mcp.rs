@@ -24,6 +24,8 @@ use crate::protocol::ToolDef;
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 type ToolFn = Arc<dyn Fn(Value, ToolContext) -> BoxFuture<ToolResult> + Send + Sync>;
+/// Tools a server computes on every `tools/list` and `tools/call` (`SdkMcpServer::tool_source`).
+type ToolSource = Arc<dyn Fn() -> Vec<SdkTool> + Send + Sync>;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 /// JSON-RPC error code for a request the client cancelled.
@@ -200,6 +202,8 @@ pub struct SdkMcpServer {
     pub timeout: Option<Duration>,
     // Shared: the session clones a server for every message it handles.
     tools: Arc<Vec<SdkTool>>,
+    /// Tools that change while the server runs, served after `tools`.
+    source: Option<ToolSource>,
     resources: Arc<std::collections::BTreeMap<String, (String, Arc<str>)>>,
     /// Running `tools/call`s by JSON-RPC id; firing one cancels the call.
     /// One map per session (`for_session`): every CLI numbers its requests
@@ -244,6 +248,7 @@ impl SdkMcpServer {
             version: "1.0.0".into(),
             timeout: None,
             tools: Arc::default(),
+            source: None,
             resources: Default::default(),
             in_flight: Arc::new(InFlight::new()),
         }
@@ -253,6 +258,21 @@ impl SdkMcpServer {
     #[must_use]
     pub fn tool(mut self, tool: SdkTool) -> Self {
         Arc::make_mut(&mut self.tools).push(tool);
+        self
+    }
+
+    /// Add tools that can change while the server runs. `source` is called on
+    /// every `tools/list` and `tools/call`: listings show the static tools,
+    /// then the source's; a call runs the static tool of that name if there
+    /// is one, else the source's. `initialize` then advertises
+    /// `tools.listChanged`; telling the client that the list changed
+    /// (`notifications/tools/list_changed`) is up to the host. Source tools
+    /// are not in `qualified_tool_names`, so they are not allowed in advance:
+    /// allow them by server (`mcp__<server>`) or in `can_use_tool`. Setting a
+    /// source again replaces the earlier one.
+    #[must_use]
+    pub fn tool_source(mut self, source: impl Fn() -> Vec<SdkTool> + Send + Sync + 'static) -> Self {
+        self.source = Some(Arc::new(source));
         self
     }
 
@@ -271,7 +291,8 @@ impl SdkMcpServer {
         self
     }
 
-    /// Fully qualified tool names as Claude sees them: `mcp__<server>__<tool>`.
+    /// Fully qualified names of the static tools as Claude sees them:
+    /// `mcp__<server>__<tool>`. Tools from `tool_source` are not included.
     #[must_use]
     pub fn qualified_tool_names(&self) -> Vec<String> {
         self.tools.iter().map(|t| format!("mcp__{}__{}", self.name, t.def.name)).collect()
@@ -333,7 +354,8 @@ impl SdkMcpServer {
         let params = message.get("params");
         match method {
             "initialize" => {
-                let mut capabilities = json!({ "tools": {} });
+                let tools = if self.source.is_some() { json!({ "listChanged": true }) } else { json!({}) };
+                let mut capabilities = json!({ "tools": tools });
                 if !self.resources.is_empty() {
                     capabilities["resources"] = json!({});
                 }
@@ -369,7 +391,8 @@ impl SdkMcpServer {
             }
             m if m.starts_with("notifications/") => json!({ "jsonrpc": "2.0", "result": {} }),
             "tools/list" => {
-                let tools: Vec<Value> = self.tools.iter().map(|t| tool_listing(&t.def)).collect();
+                let dynamic = self.source.as_ref().map(|source| source()).unwrap_or_default();
+                let tools: Vec<Value> = self.tools.iter().chain(&dynamic).map(|t| tool_listing(&t.def)).collect();
                 rpc_result(id, json!({ "tools": tools }))
             }
             "tools/call" => {
@@ -391,10 +414,14 @@ impl SdkMcpServer {
     ) -> Value {
         let name = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
         let args = params.and_then(|p| p.get("arguments")).cloned().unwrap_or_else(|| json!({}));
-        let Some(tool) = self.tools.iter().find(|t| t.def.name == name) else {
+        let handler = self.tools.iter().find(|t| t.def.name == name).map(|t| t.handler.clone()).or_else(|| {
+            let source = self.source.as_ref()?;
+            source().into_iter().find(|t| t.def.name == name).map(|t| t.handler)
+        });
+        let Some(handler) = handler else {
             return rpc_error(id, -32602, &format!("Tool '{name}' not found"));
         };
-        let run = (tool.handler)(args, ToolContext::from_params(params, session_id));
+        let run = handler(args, ToolContext::from_params(params, session_id));
         let outcome = tokio::select! {
             result = run => Some(result),
             Ok(()) = &mut registration.cancelled => None,
@@ -470,5 +497,33 @@ mod tests {
         assert_eq!(list["result"]["resources"], json!([{"uri":"ui://docs","name":"ui://docs","mimeType":"text/html"}]));
         let read = server.handle(&json!({"id":3,"method":"resources/read","params":{"uri":"ui://docs"}})).await;
         assert_eq!(read["result"]["contents"][0]["text"], "private content");
+    }
+
+    #[tokio::test]
+    async fn tool_source_lists_after_static_tools_and_static_wins_a_call() {
+        let tool = |name: &str, answer: &'static str| {
+            let def = ToolDef { name: name.into(), ..Default::default() };
+            SdkTool::new(def, move |_| async move { ToolResult::text(answer) })
+        };
+        let init = json!({"id":1,"method":"initialize"});
+        let server = SdkMcpServer::new("s").tool(tool("a", "static a"));
+        assert_eq!(server.handle(&init).await["result"]["capabilities"]["tools"], json!({}));
+        let shown = Arc::new(std::sync::Mutex::new(vec!["a", "b"]));
+        let names = shown.clone();
+        let server = server.tool_source(move || {
+            let names = names.lock().map(|n| n.clone()).unwrap_or_default();
+            names.into_iter().map(|n| tool(n, "source")).collect()
+        });
+        assert_eq!(server.handle(&init).await["result"]["capabilities"]["tools"], json!({"listChanged": true}));
+        let list = server.handle(&json!({"id":2,"method":"tools/list"})).await;
+        let listed: Vec<_> = list["result"]["tools"].as_array().into_iter().flatten().map(|t| t["name"].clone()).collect();
+        assert_eq!(listed, [json!("a"), json!("a"), json!("b")]);
+        let call = |id: u64, name: &str| json!({"id":id,"method":"tools/call","params":{"name":name}});
+        assert_eq!(server.handle(&call(3, "a")).await["result"]["content"][0]["text"], "static a");
+        assert_eq!(server.handle(&call(4, "b")).await["result"]["content"][0]["text"], "source");
+        if let Ok(mut names) = shown.lock() {
+            names.clear();
+        }
+        assert_eq!(server.handle(&call(5, "b")).await["error"]["code"], -32602);
     }
 }

@@ -563,6 +563,8 @@ let opts = SessionOptions {
 
 Claude sees the tool as `mcp__files__search_files`. The doc comment becomes its description, and the arguments are read from the call with serde. An `Err` is shown to Claude as a failed call. Your tools are allowed to run without asking.
 
+Tools that come and go while the server runs go in `SdkMcpServer::tool_source`, a function called on every listing and call. They are listed after the static tools, a static tool wins a name both have, and `initialize` advertises `tools.listChanged`; sending `notifications/tools/list_changed` is up to your host. Source tools are not allowed in advance: allow the server (`mcp__<server>`) or decide in `can_use_tool`.
+
 Other MCP servers (stdio, HTTP or SSE) go in `Initialize::mcp_servers`. Replace runtime servers with `session.set_mcp_servers(...)`. To approve specific tools at registration, enable `SessionOptions::dynamic_mcp_permissions` and pass exact names.
 
 ```rust
