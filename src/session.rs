@@ -86,12 +86,52 @@ pub enum SessionError {
     /// A recording passed to `replay` that cannot be replayed.
     #[error("invalid recording: {0}")]
     InvalidRecording(String),
+    /// [`Session::detach`] was refused: the session runs no CLI process
+    /// whose pipes can be handed over, or it is closing.
+    #[error("cannot detach: {0}")]
+    NotDetachable(&'static str),
 }
 
 /// `Result` with `SessionError`.
 pub type Result<T> = std::result::Result<T, SessionError>;
 
 use crate::lifecycle::SessionState;
+
+/// How long [`Session::detach`] waits for running request handlers, the
+/// writer and the reader.
+pub const DETACH_GRACE: Duration = Duration::from_secs(5);
+
+/// A CLI a [`Session`] stopped driving with [`Session::detach`]: what
+/// [`Session::adopt`] needs, besides the pipe ends, to drive it again.
+/// Plain data, for a host to write down across its `exec`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Detached {
+    /// The CLI's pid, also its process group.
+    pub pid: i32,
+    /// Read first, before the pipe: requests the CLI made that got no answer,
+    /// then the stdout bytes that were read and not handled. Raw bytes: they
+    /// can end inside a UTF-8 character.
+    stdout: Vec<u8>,
+    session_id: Option<String>,
+    next_request_id: u64,
+    initialize_response: Option<serde_json::Value>,
+    cli_version: Option<String>,
+    /// The model last set; `None` when an update's outcome is unknown.
+    model: Option<Option<String>>,
+    retire: bool,
+    /// Uuid and timestamp of each prompt whose turn has not ended.
+    prompts: Vec<(String, Option<String>)>,
+    dynamic_grants: Option<Vec<String>>,
+    code_mode_active: Option<bool>,
+}
+
+/// A CLI request whose handler waits for a person: carrying it across a
+/// detach asks again, which is harmless; a hook or tool call would run twice.
+fn waits_for_person(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+        matches!(v["request"]["subtype"].as_str(), Some("can_use_tool" | "elicitation" | "request_user_dialog"))
+    })
+}
 
 fn mark_closing(state: &watch::Sender<SessionState>) {
     state.send_if_modified(|current| {
@@ -559,6 +599,10 @@ pub(crate) struct Transport {
     pub(crate) task: Option<tokio::task::AbortHandle>,
     #[cfg(unix)]
     pub(crate) marker: Option<crate::process_tree::SessionMarker>,
+    /// Unix, a CLI process: copies of its stdin, stdout and stderr pipe ends,
+    /// kept so [`Session::detach`] can hand the running CLI to another process.
+    #[cfg(unix)]
+    pub(crate) fds: Option<[std::os::fd::OwnedFd; 3]>,
     /// Windows: a job holding the CLI and every process it starts.
     #[cfg(windows)]
     pub(crate) job: Option<win32job::Job>,
@@ -632,6 +676,17 @@ struct SessionInner {
     /// Windows: dropping it ends every process in it; `None` once ended.
     #[cfg(windows)]
     job: std::sync::Mutex<Option<win32job::Job>>,
+    /// Unix, a CLI process: its pipe ends for [`Session::detach`]. Taken
+    /// before stdin closes, or the copy would keep the CLI from seeing EOF.
+    #[cfg(unix)]
+    fds: std::sync::Mutex<Option<[std::os::fd::OwnedFd; 3]>>,
+    /// Tells the reader to stop for [`Session::detach`].
+    detach: watch::Sender<bool>,
+    /// The reader's unread stdout bytes, once it stopped for a detach.
+    unread: std::sync::Mutex<Option<oneshot::Receiver<Vec<u8>>>>,
+    /// `true` once the writer has written every queued frame and stopped.
+    writer_done: watch::Receiver<bool>,
+    /// Reader, writer and watchdog.
     _tasks: [JoinHandle<()>; 3],
 }
 
@@ -654,8 +709,9 @@ struct Responder {
     /// or cancelled). Each keeps one more generation of servers answering.
     uncertain_mcp_updates: std::sync::atomic::AtomicUsize,
     /// Running handlers of CLI control requests, by request id, so a
-    /// `control_cancel_request` can stop them.
-    in_flight: DashMap<String, tokio::task::AbortHandle>,
+    /// `control_cancel_request` can stop them, with the request's line so
+    /// [`Session::detach`] can carry one that is still unanswered.
+    in_flight: DashMap<String, (tokio::task::AbortHandle, String)>,
     /// The session's id, for `ToolContext::session_id`.
     session_id: Arc<RwLock<Option<String>>>,
 }
@@ -768,6 +824,15 @@ impl Session {
         else {
             return Err(SessionError::Io(std::io::Error::other("subprocess pipes missing")));
         };
+        #[cfg(unix)]
+        let fds = {
+            use std::os::fd::AsFd;
+            Some([
+                stdin.as_fd().try_clone_to_owned()?,
+                stdout.as_fd().try_clone_to_owned()?,
+                stderr.as_fd().try_clone_to_owned()?,
+            ])
+        };
         let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
         // Exit is the child's, not stderr's EOF: a tool the CLI started can
@@ -788,6 +853,8 @@ impl Session {
             task: None,
             #[cfg(unix)]
             marker,
+            #[cfg(unix)]
+            fds,
             #[cfg(windows)]
             job,
         };
@@ -821,6 +888,8 @@ impl Session {
             task: None,
             #[cfg(unix)]
             marker: None,
+            #[cfg(unix)]
+            fds: None,
             #[cfg(windows)]
             job: None,
         };
@@ -836,6 +905,26 @@ impl Session {
         record: Option<tokio::fs::File>,
         startup_settings: Option<serde_json::Value>,
     ) -> Result<Self> {
+        init.hooks = opts.hooks.initialize_config();
+        let session = Self::start(transport, opts, record);
+        let body = serde_json::to_value(&init)?;
+        let mut body = with_subtype(body, "initialize");
+        let require_confirmation = startup_settings.is_some();
+        if let Some(settings) = startup_settings {
+            body["settings"] = settings;
+        }
+        let response = session.request_with_timeout(&body, INITIALIZE_TIMEOUT).await?;
+        let _ = session.0.initialize_response.set(response);
+        if require_confirmation && session.settings_applied() != Some(true) {
+            session.close().await;
+            return Err(SessionError::InitializeSettings("CLI did not confirm settings_applied"));
+        }
+        session.read_cli_version().await;
+        Ok(session)
+    }
+
+    /// Run the session's reader, writer and watchdog over `transport`, without the handshake.
+    fn start(transport: Transport, opts: SessionOptions, record: Option<tokio::fs::File>) -> Self {
         let Transport {
             stdin,
             stdout,
@@ -845,6 +934,8 @@ impl Session {
             task,
             #[cfg(unix)]
             marker,
+            #[cfg(unix)]
+            fds,
             #[cfg(windows)]
             job,
         } = transport;
@@ -857,6 +948,9 @@ impl Session {
         let (exit_tx, exit_rx) = watch::channel(None);
         let (reader_done_tx, reader_done) = watch::channel(false);
         let prompts = Arc::new(PromptsInFlight::default());
+        let (detach, detach_rx) = watch::channel(false);
+        let (unread_tx, unread_rx) = oneshot::channel();
+        let (writer_done_tx, writer_done) = watch::channel(false);
 
         let writer = tokio::spawn(async move {
             let mut w = BufWriter::new(stdin);
@@ -869,6 +963,7 @@ impl Session {
                 }
             }
             let _ = w.shutdown().await;
+            let _ = writer_done_tx.send(true);
         });
 
         let state2 = state.clone();
@@ -903,9 +998,11 @@ impl Session {
             responder: responder.clone(),
             done: reader_done_tx,
             max_frame: opts.max_frame_bytes,
+            detach: detach_rx,
+            unread: Some(unread_tx),
         }));
 
-        let session = Session(Arc::new(SessionInner {
+        Session(Arc::new(SessionInner {
             session_id,
             stdin_tx: Mutex::new(Some(stdin_tx)),
             fanout,
@@ -931,24 +1028,13 @@ impl Session {
             group_ended: AtomicBool::new(false),
             #[cfg(windows)]
             job: std::sync::Mutex::new(job),
+            #[cfg(unix)]
+            fds: std::sync::Mutex::new(fds),
+            detach,
+            unread: std::sync::Mutex::new(Some(unread_rx)),
+            writer_done,
             _tasks: [reader, writer, watchdog],
-        }));
-
-        init.hooks = opts.hooks.initialize_config();
-        let body = serde_json::to_value(&init)?;
-        let mut body = with_subtype(body, "initialize");
-        let require_confirmation = startup_settings.is_some();
-        if let Some(settings) = startup_settings {
-            body["settings"] = settings;
-        }
-        let response = session.request_with_timeout(&body, INITIALIZE_TIMEOUT).await?;
-        let _ = session.0.initialize_response.set(response);
-        if require_confirmation && session.settings_applied() != Some(true) {
-            session.close().await;
-            return Err(SessionError::InitializeSettings("CLI did not confirm settings_applied"));
-        }
-        session.read_cli_version().await;
-        Ok(session)
+        }))
     }
 
     /// A completed handshake determines compatibility. Versions are informational.
@@ -960,6 +1046,159 @@ impl Session {
         {
             let _ = self.0.cli_version.set(version.to_owned());
         }
+    }
+
+    /// Stop driving the CLI without ending it, so another process can take it
+    /// over with [`Session::adopt`]: a host that restarts by `exec` keeps its
+    /// turns running. Returns what the adopter needs to know and the CLI's
+    /// stdin, stdout and stderr pipe ends, to hand over (for example over a
+    /// Unix socket); the process stays a child of this process across `exec`.
+    ///
+    /// Handlers still running for a CLI request are given [`DETACH_GRACE`] to
+    /// answer, except those waiting for a person (`can_use_tool`,
+    /// `elicitation`, `request_user_dialog`): an unanswered request is carried
+    /// and the adopter's handler gets it again under the same request id. A
+    /// hook or SDK MCP call still running after the grace is carried too, and
+    /// runs a second time. Host requests still waiting for an answer fail.
+    ///
+    /// Afterwards this `Session` is closed: its calls fail with
+    /// [`SessionError::Closed`] and dropping it signals nothing.
+    #[cfg(unix)]
+    pub async fn detach(&self) -> Result<(Detached, [std::os::fd::OwnedFd; 3])> {
+        if *self.0.state.borrow() != SessionState::Running {
+            return Err(SessionError::NotDetachable("the CLI is not running"));
+        }
+        let Some(fds) = lock(&self.0.fds).take() else {
+            return Err(SessionError::NotDetachable("the session runs no CLI process of its own"));
+        };
+        self.0.closed.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + DETACH_GRACE;
+        while tokio::time::Instant::now() < deadline
+            && self.0.responder.in_flight.iter().any(|e| !waits_for_person(&e.value().1))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let carried: Vec<String> = self.0.responder.in_flight.iter().map(|e| e.value().1.clone()).collect();
+        // The writer drains what is queued and stops; the kept copy of stdin
+        // keeps the pipe open for the adopter.
+        self.0.stdin_tx.lock().await.take();
+        let mut writer_done = self.0.writer_done.clone();
+        let _ = tokio::time::timeout(DETACH_GRACE, writer_done.wait_for(|d| *d)).await;
+        let unread = lock(&self.0.unread).take();
+        let _ = self.0.detach.send(true);
+        let unread = match unread {
+            Some(rx) => tokio::time::timeout(DETACH_GRACE, rx).await.ok().and_then(|r| r.ok()),
+            None => None,
+        };
+        let Some(unread) = unread else {
+            // The reader is gone: the CLI's stdout ended, and so did the CLI.
+            return Err(SessionError::NotDetachable("the CLI's output ended"));
+        };
+        // Nothing may signal the CLI now: not `Drop`, not the watchdog's child handle.
+        self.0.group_ended.store(true, Ordering::Release);
+        lock(&self.0.marker).take();
+        for task in &self.0._tasks {
+            task.abort();
+        }
+        mark_closing(&self.0.state);
+        let mut stdout = Vec::new();
+        for line in carried {
+            stdout.extend_from_slice(line.as_bytes());
+            stdout.push(b'\n');
+        }
+        stdout.extend(unread);
+        let model = match &*self.0.model.lock().await {
+            ModelSelection::Known(m) => Some(m.clone()),
+            ModelSelection::Unknown => None,
+        };
+        let detached = Detached {
+            pid: self.0.pgid.ok_or(SessionError::NotDetachable("the CLI's pid is unknown"))?,
+            stdout,
+            session_id: self.session_id(),
+            next_request_id: self.0.next_request_id.load(Ordering::Relaxed),
+            initialize_response: self.0.initialize_response.get().cloned(),
+            cli_version: self.0.cli_version.get().cloned(),
+            model,
+            retire: self.0.retire.load(Ordering::Acquire),
+            prompts: self.0.prompts.snapshot(),
+            dynamic_grants: self
+                .0
+                .responder
+                .dynamic_grants
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
+            code_mode_active: lock(&self.0.fanout).code_mode_active,
+        };
+        Ok((detached, fds))
+    }
+
+    /// Take over a CLI another process detached with [`Session::detach`]:
+    /// read and write its pipes again, with no new `initialize`. Of `opts`,
+    /// the handlers (hooks, `can_use_tool`, MCP servers, …) apply and must be
+    /// the detached session's, hooks in the same order; requests the CLI made
+    /// before the detach and got no answer to reach them first.
+    ///
+    /// The process must be a child of this one (the same process after `exec`).
+    #[cfg(unix)]
+    pub async fn adopt(detached: Detached, fds: [std::os::fd::OwnedFd; 3], opts: SessionOptions) -> Result<Self> {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::unix::pipe;
+        let kept = [fds[0].try_clone()?, fds[1].try_clone()?, fds[2].try_clone()?];
+        let [stdin, stdout, stderr] = fds;
+        let stdin = pipe::Sender::from_owned_fd(stdin)?;
+        let stdout = std::io::Cursor::new(detached.stdout).chain(pipe::Receiver::from_owned_fd(stdout)?);
+        let stderr = pipe::Receiver::from_owned_fd(stderr)?;
+        let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+        let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
+        let pid = detached.pid;
+        // On a plain thread: a runtime waits for its blocking pool when it shuts
+        // down, and this wait lasts as long as the CLI, across the next `exec`.
+        let (exit_tx, exit_rx) = oneshot::channel();
+        std::thread::Builder::new().name("claude-session-wait".into()).spawn(move || {
+            use nix::sys::wait::{waitpid, WaitStatus};
+            let code = match waitpid(nix::unistd::Pid::from_raw(pid), None) {
+                Ok(WaitStatus::Exited(_, code)) => Some(code),
+                _ => None,
+            };
+            let _ = exit_tx.send(code);
+        })?;
+        let exit = Box::pin(async move { exit_rx.await.ok().flatten() });
+        let stderr_tail = Box::pin(async move {
+            if tokio::time::timeout(STDERR_LINGER, &mut drain).await.is_err() {
+                drain.abort();
+            }
+            Vec::from(std::mem::take(&mut *lock(&tail))).join("\n")
+        });
+        let transport = Transport {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            exit,
+            stderr_tail,
+            pgid: Some(pid),
+            task: None,
+            marker: None,
+            fds: Some(kept),
+        };
+        let session = Self::start(transport, opts, None);
+        *session.0.session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner) = detached.session_id;
+        session.0.next_request_id.store(detached.next_request_id, Ordering::Relaxed);
+        if let Some(init) = detached.initialize_response {
+            let _ = session.0.initialize_response.set(init);
+        }
+        if let Some(version) = detached.cli_version {
+            let _ = session.0.cli_version.set(version);
+        }
+        *session.0.model.lock().await = match detached.model {
+            Some(m) => ModelSelection::Known(m),
+            None => ModelSelection::Unknown,
+        };
+        session.0.retire.store(detached.retire, Ordering::Release);
+        session.0.prompts.restore(detached.prompts);
+        if let (Some(grants), Some(kept)) = (&session.0.responder.dynamic_grants, detached.dynamic_grants) {
+            *grants.write().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
+        }
+        lock(&session.0.fanout).code_mode_active = detached.code_mode_active;
+        Ok(session)
     }
 
     /// Spawn with `--resume <previous_id>`; the CLI reloads its own transcript.
@@ -1701,6 +1940,9 @@ impl Session {
         } else {
             blocking(move || tool_groups(pgid)).await
         };
+        // A kept copy of the stdin pipe would keep the CLI from seeing EOF.
+        #[cfg(unix)]
+        lock(&self.0.fds).take();
         self.0.stdin_tx.lock().await.take();
         let mut exit = self.wait_exit(CLOSE_GRACE).await;
         #[cfg(unix)]
@@ -1999,6 +2241,15 @@ impl PromptsInFlight {
         lock(&self.0).retain(|p| !p.uuid.eq_ignore_ascii_case(uuid));
     }
 
+    /// Uuid and timestamp of each prompt in flight, oldest first.
+    fn snapshot(&self) -> Vec<(String, Option<String>)> {
+        lock(&self.0).iter().map(|p| (p.uuid.clone(), p.timestamp.clone())).collect()
+    }
+
+    fn restore(&self, prompts: Vec<(String, Option<String>)>) {
+        *lock(&self.0) = prompts.into_iter().map(|(uuid, timestamp)| PendingPrompt { uuid, timestamp }).collect();
+    }
+
     /// A turn ended with `result`. It names the prompts it answered (several
     /// when the CLI merged them into one turn); one that names none and was
     /// not started by the CLI itself answered the oldest.
@@ -2082,7 +2333,7 @@ fn end_groups(groups: &[i32], marker: Option<&crate::process_tree::SessionMarker
 /// Feed every stderr line to `on_stderr` and keep the last ones in `tail`.
 /// A panicking callback is logged, not fatal: the drain must keep running.
 async fn drain_stderr(
-    stderr: tokio::process::ChildStderr,
+    stderr: impl AsyncRead + Unpin,
     on_stderr: Option<OnStderr>,
     tail: Arc<std::sync::Mutex<VecDeque<String>>>,
 ) {
@@ -2336,6 +2587,14 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
     fn buffered_is_empty(&self) -> bool {
         self.inner.buffer().is_empty()
     }
+
+    /// The bytes read from the stream and not yet returned as a line: the
+    /// start of a partly read line, then what is buffered after it.
+    fn into_unread(self) -> Vec<u8> {
+        let mut bytes = self.line;
+        bytes.extend_from_slice(self.inner.buffer());
+        bytes
+    }
 }
 
 /// State the reader task shares with the Session.
@@ -2351,10 +2610,14 @@ struct Reader {
     responder: Arc<Responder>,
     done: watch::Sender<bool>,
     max_frame: Option<usize>,
+    /// Set by [`Session::detach`]: stop between lines and hand back what is unread.
+    detach: watch::Receiver<bool>,
+    unread: Option<oneshot::Sender<Vec<u8>>>,
 }
 
 async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
-    let Reader { record, mut exit, fanout, session_id, pending, prompts, responder, done, max_frame } = reader;
+    let Reader { record, mut exit, fanout, session_id, pending, prompts, responder, done, max_frame, mut detach, mut unread } =
+        reader;
     // Runs on EOF and on a panic alike, so streams and waiters never hang.
     let cleanup = ReaderCleanup {
         fanout: fanout.clone(),
@@ -2382,6 +2645,12 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                 _ = exit.wait_for(Option::is_some) => {
                     exited = true;
                     continue;
+                }
+                _ = detach.wait_for(|d| *d) => {
+                    if let Some(tx) = unread.take() {
+                        let _ = tx.send(lines.into_unread());
+                    }
+                    break;
                 }
             }
         };
@@ -2445,7 +2714,7 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                 let mcp = responder.mcp_target(&req);
                 let handler = responder.clone();
                 let task = tokio::spawn(async move { handler.respond(req, mcp).await });
-                responder.in_flight.insert(request_id.clone(), task.abort_handle());
+                responder.in_flight.insert(request_id.clone(), (task.abort_handle(), line.clone()));
                 let responder = responder.clone();
                 tokio::spawn(async move {
                     let outcome = task.await;
@@ -2460,7 +2729,7 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
                 });
             }
             InboundMessage::ControlCancelRequest(cancel) => {
-                if let Some((_, task)) = responder.in_flight.remove(&cancel.request_id) {
+                if let Some((_, (task, _))) = responder.in_flight.remove(&cancel.request_id) {
                     task.abort();
                 }
             }
@@ -2527,7 +2796,7 @@ impl Drop for ReaderCleanup {
         self.pending.clear();
         // Handlers still waiting (a permission prompt, an elicitation) have
         // no CLI left to answer.
-        self.responder.in_flight.retain(|_, task| {
+        self.responder.in_flight.retain(|_, (task, _)| {
             task.abort();
             false
         });

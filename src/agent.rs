@@ -546,7 +546,7 @@ impl Drop for CancelOnDrop {
 /// assistant messages; with partial messages on, the main thread's also come
 /// piece by piece before. Frames of subagents (`parent_tool_use_id` set) are
 /// wrapped in `AgentEvent::Subagent`; their text comes from complete messages only.
-fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
+pub(crate) fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
     match msg {
         InboundMessage::Assistant(a) => {
             let events = a.message.content.iter().filter_map(|block| match block {

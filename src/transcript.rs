@@ -1,0 +1,57 @@
+//! A Claude Code transcript (`~/.claude/projects/<dir>/<session id>.jsonl`):
+//! the conversation a session keeps on disk, read back as the events its live
+//! stream produced, so a host can show a conversation it did not run.
+
+use serde::Deserialize as _;
+use serde_json::Value;
+
+use crate::agent::{to_events, AgentEvent};
+use crate::protocol::InboundMessage;
+
+/// What one transcript line shows.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Entry {
+    /// A prompt the person wrote.
+    Prompt {
+        /// The line's `uuid`.
+        uuid: Option<String>,
+        /// The prompt's text.
+        text: String,
+    },
+    /// An event the live stream produced for this line: text, thinking, a
+    /// tool call or result, or the `Message` marker after an assistant line.
+    Event(AgentEvent),
+}
+
+/// The entries one transcript line stands for. Lines that are not messages
+/// (hooks, queue operations, summaries), subagent lines (`isSidechain`), and
+/// prompts Claude Code wrote itself (`isMeta`, slash-command echoes,
+/// compaction summaries) give none.
+#[must_use]
+pub fn entries(line: &str) -> Vec<Entry> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return vec![];
+    };
+    if !matches!(v["type"].as_str(), Some("user" | "assistant")) || v["isSidechain"] == true {
+        return vec![];
+    }
+    let Ok(msg) = InboundMessage::deserialize(&v) else {
+        return vec![];
+    };
+    if let InboundMessage::User(u) = &msg
+        && u.tool_results().is_empty()
+    {
+        let text = u.text();
+        let written_by_claude_code = v["isMeta"] == true
+            || v["isCompactSummary"] == true
+            || text.starts_with("<command-")
+            || text.starts_with("<local-command-");
+        return if written_by_claude_code || text.trim().is_empty() {
+            vec![]
+        } else {
+            vec![Entry::Prompt { uuid: u.uuid.clone(), text }]
+        };
+    }
+    to_events(&msg).into_iter().map(Entry::Event).collect()
+}

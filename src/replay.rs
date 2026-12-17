@@ -203,6 +203,8 @@ async fn connect_recording_with(recording: Recording, opts: SessionOptions, how:
             task: Some(abort),
             #[cfg(unix)]
             marker: None,
+            #[cfg(unix)]
+            fds: None,
             #[cfg(windows)]
             job: None,
         };

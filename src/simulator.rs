@@ -358,6 +358,8 @@ impl Simulator {
             task: Some(abort),
             #[cfg(unix)]
             marker: None,
+            #[cfg(unix)]
+            fds: None,
             #[cfg(windows)]
             job: None,
         };

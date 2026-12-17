@@ -134,6 +134,7 @@ pub mod resources;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod session;
+pub mod transcript;
 #[cfg(feature = "simulator")]
 pub mod simulator;
 
@@ -174,7 +175,7 @@ pub use protocol::{
     BackgroundTasksRequest,
 };
 pub use session::{
-    BoundedEvents, CanUseTool, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
+    BoundedEvents, CanUseTool, Detached, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
     SessionOptions, SettingsDelivery, SettingsSource, WeakSession,
 };
 
