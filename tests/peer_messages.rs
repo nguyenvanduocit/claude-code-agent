@@ -178,6 +178,8 @@ async fn held_then_delivered() {
     // at its limit), and its `result` carries the same origin.
     let AgentEvent::Text(limit) = next_typed(&mut events).await else { panic!("expected the turn's text") };
     assert!(limit.starts_with("You've hit your weekly limit"));
+    let AgentEvent::Message { uuid } = next_typed(&mut events).await else { panic!("expected the message id") };
+    assert!(!uuid.is_empty());
     let AgentEvent::Error(turn) = next_typed(&mut events).await else { panic!("expected the turn's end") };
     assert_eq!(turn.result.unwrap().origin.unwrap()["name"], "claude-code-agent-47");
     session.close().await;
@@ -211,6 +213,7 @@ async fn direct_message() {
     let AgentEvent::IncomingPrompt(prompt) = next_typed(&mut events).await else { panic!("expected the message") };
     assert_eq!(prompt.peer.expect("the sender").body, "Test ping B from the peer-messages work (same mode, no hold expected). No action needed.");
     assert!(matches!(next_typed(&mut events).await, AgentEvent::Text(_)));
+    assert!(matches!(next_typed(&mut events).await, AgentEvent::Message { .. }));
     assert!(matches!(next_typed(&mut events).await, AgentEvent::Error(_)));
     session.close().await;
     println!("peer_messages: a message in the same mode arrives without a hold");

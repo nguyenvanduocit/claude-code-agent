@@ -57,6 +57,14 @@ pub enum AgentEvent {
         /// The tool's full output (`tool_use_result`), when reported.
         structured: Option<serde_json::Value>,
     },
+    /// The CLI's id for the main thread's assistant message whose blocks
+    /// came just before. `SessionOptions::resume_session_at` takes it, so a
+    /// host that keeps it can resume or fork the conversation at this message.
+    /// Only for frames that carry a `uuid`; never for subagent frames.
+    Message {
+        /// The assistant frame's `uuid`.
+        uuid: String,
+    },
     /// An event of a subagent, started by the `Agent`/`Task` tool call
     /// `parent_tool_use_id`.
     Subagent {
@@ -565,7 +573,10 @@ fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
                 }),
                 _ => None,
             });
-            in_thread(a.parent_tool_use_id.as_deref(), events.collect())
+            match (a.parent_tool_use_id.as_deref(), &a.uuid) {
+                (None, Some(uuid)) => events.chain([AgentEvent::Message { uuid: uuid.clone() }]).collect(),
+                (parent, _) => in_thread(parent, events.collect()),
+            }
         }
 
         InboundMessage::User(u) => {

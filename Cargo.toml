@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-agent"
-version = "0.17.1"
+version = "0.17.2"
 rust-version = "1.88"
 edition = "2024"
 description = "Rust SDK for supervising Claude Code sessions, subagents and process trees, with typed hooks, per-process telemetry and deterministic replay"
