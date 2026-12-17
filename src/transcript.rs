@@ -12,16 +12,21 @@ use crate::protocol::InboundMessage;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Entry {
-    /// A prompt the person wrote.
+    /// A prompt a turn started on: the person's, or one Claude Code sent
+    /// itself (a finished background task, a peer message).
     Prompt {
         /// The line's `uuid`.
         uuid: Option<String>,
         /// The prompt's text.
         text: String,
+        /// `origin.kind` of a prompt Claude Code sent itself, as
+        /// `ResultMessage::origin` names it (`"task-notification"`); `None`
+        /// for the person's.
+        origin: Option<String>,
     },
     /// An event the live stream produced for this line: text, thinking, a
     /// tool call or result, or the `Message` marker after an assistant line.
-    Event(AgentEvent),
+    Event(Box<AgentEvent>),
 }
 
 /// The entries one transcript line stands for. Lines that are not messages
@@ -50,8 +55,9 @@ pub fn entries(line: &str) -> Vec<Entry> {
         return if written_by_claude_code || text.trim().is_empty() {
             vec![]
         } else {
-            vec![Entry::Prompt { uuid: u.uuid.clone(), text }]
+            let origin = v["origin"]["kind"].as_str().map(str::to_owned);
+            vec![Entry::Prompt { uuid: u.uuid.clone(), text, origin }]
         };
     }
-    to_events(&msg).into_iter().map(Entry::Event).collect()
+    to_events(&msg).into_iter().map(|e| Entry::Event(Box::new(e))).collect()
 }
