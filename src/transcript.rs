@@ -35,10 +35,23 @@ pub enum Entry {
 /// compaction summaries) give none.
 #[must_use]
 pub fn entries(line: &str) -> Vec<Entry> {
+    read(line, false)
+}
+
+/// The entries one line of a subagent's own transcript stands for
+/// (`<session id>/subagents/**/agent-<agent id>.jsonl`, written for a
+/// workflow's agents, which the live stream does not carry). As [`entries`],
+/// with the subagent's lines, all `isSidechain`, kept.
+#[must_use]
+pub fn agent_entries(line: &str) -> Vec<Entry> {
+    read(line, true)
+}
+
+fn read(line: &str, sidechain: bool) -> Vec<Entry> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
     };
-    if !matches!(v["type"].as_str(), Some("user" | "assistant")) || v["isSidechain"] == true {
+    if !matches!(v["type"].as_str(), Some("user" | "assistant")) || (v["isSidechain"] == true) != sidechain {
         return vec![];
     }
     let Ok(msg) = InboundMessage::deserialize(&v) else {
