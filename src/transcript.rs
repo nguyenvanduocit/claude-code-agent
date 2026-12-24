@@ -30,7 +30,7 @@ pub enum Entry {
 }
 
 /// The entries one transcript line stands for. Lines that are not messages
-/// (hooks, queue operations, summaries), subagent lines (`isSidechain`), and
+/// (hooks, queue operations, compaction records), subagent lines (`isSidechain`), and
 /// prompts Claude Code wrote itself (`isMeta`, slash-command echoes,
 /// compaction summaries) give none.
 #[must_use]
@@ -51,7 +51,9 @@ fn read(line: &str, sidechain: bool) -> Vec<Entry> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
     };
-    if !matches!(v["type"].as_str(), Some("user" | "assistant")) || (v["isSidechain"] == true) != sidechain {
+    if !matches!(v["type"].as_str(), Some("user" | "assistant" | "tool_use_summary"))
+        || (v["isSidechain"] == true) != sidechain
+    {
         return vec![];
     }
     let Ok(msg) = InboundMessage::deserialize(&v) else {

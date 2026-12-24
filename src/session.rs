@@ -32,8 +32,8 @@ use crate::mcp::{server_map, CallRegistration, SdkMcpServer};
 use crate::protocol::{
     Autocompact, CanUseToolRequest, ControlRequest, ControlRequestBody, ControlResponse, Effort,
     ElicitationRequest, ElicitationResponse, InboundControlResponseBody, InboundMessage, Initialize,
-    OutboundControlRequest, PermissionMode, PermissionPrompts, ResultMessage, Thinking, ThinkingDisplay,
-    ToolDecision,
+    OutboundControlRequest, PermissionMode, PermissionPrompts, ResultMessage, SideAnswer, SideQuestion, Thinking,
+    ThinkingDisplay, ToolDecision,
     UserDialogRequest, UserDialogResponse,
 };
 
@@ -70,6 +70,9 @@ pub enum SessionError {
         subtype: String,
         /// The CLI's error message.
         error: String,
+        /// The CLI's `error_code`, e.g. `side_question_busy`; `None` when it
+        /// sent none or the SDK refused the request itself.
+        code: Option<String>,
     },
     /// No answer to the control request (named by its `subtype`) in time
     /// (`SessionOptions::control_timeout` for requests after initialize).
@@ -125,6 +128,25 @@ pub struct Detached {
     code_mode_active: Option<bool>,
 }
 
+/// Windows: what [`Session::detach`] hands over besides [`Detached`]. Every
+/// handle must reach the adopter (inherited or duplicated): a pipe end left
+/// behind is output lost, and the job's handle keeps the CLI alive.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct DetachedHandles {
+    /// The write end of the CLI's stdin.
+    pub stdin: std::os::windows::io::OwnedHandle,
+    /// The read end of the CLI's stdout.
+    pub stdout: std::os::windows::io::OwnedHandle,
+    /// The read end of the CLI's stderr.
+    pub stderr: std::os::windows::io::OwnedHandle,
+    /// The CLI process, to wait for its exit.
+    pub process: std::os::windows::io::OwnedHandle,
+    /// The job holding the CLI and what it started; `None` when Windows
+    /// refused one. Closing its last handle ends them all.
+    pub job: Option<std::os::windows::io::OwnedHandle>,
+}
+
 /// A CLI request whose handler waits for a person: carrying it across a
 /// detach asks again, which is harmless; a hook or tool call would run twice.
 fn waits_for_person(line: &str) -> bool {
@@ -160,6 +182,9 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_UNCERTAIN_MCP_UPDATES: usize = 3;
 /// Default of `SessionOptions::control_timeout`.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `Session::side_question` waits: the deadline Claude Code itself
+/// gives a side question (binary `side_question` handler, 660000 ms).
+const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(660);
 /// How long `close()` waits after closing stdin, and after each signal.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
@@ -349,6 +374,9 @@ pub struct SessionOptions {
     pub tool_search: bool,
     /// Stream partial chunks (`--include-partial-messages`).
     pub include_partial: bool,
+    /// Request labels for groups of tool calls from Claude Code. Off by default.
+    /// Explicit `env` entries take precedence. The CLI may omit labels.
+    pub include_tool_use_summaries: bool,
     /// Hook handlers, sent to the CLI in the initialize request.
     pub hooks: HookRegistry,
     /// Tool-permission handler; adds `--permission-prompt-tool stdio`.
@@ -492,6 +520,7 @@ impl Default for SessionOptions {
             name: None,
             tool_search: false,
             include_partial: false,
+            include_tool_use_summaries: false,
             hooks: HookRegistry::new(),
             can_use_tool: None,
             dynamic_mcp_permissions: false,
@@ -603,9 +632,15 @@ pub(crate) struct Transport {
     /// kept so [`Session::detach`] can hand the running CLI to another process.
     #[cfg(unix)]
     pub(crate) fds: Option<[std::os::fd::OwnedFd; 3]>,
-    /// Windows: a job holding the CLI and every process it starts.
+    /// Windows: a job holding the CLI and every process it starts; closing
+    /// its last handle ends them.
     #[cfg(windows)]
-    pub(crate) job: Option<win32job::Job>,
+    pub(crate) job: Option<std::os::windows::io::OwnedHandle>,
+    /// Windows, a CLI process: copies of its stdin, stdout and stderr pipe
+    /// ends and a handle to the process, kept so [`Session::detach`] can hand
+    /// the running CLI to another process.
+    #[cfg(windows)]
+    pub(crate) handles: Option<[std::os::windows::io::OwnedHandle; 4]>,
 }
 
 /// A live Claude Code session. Cheap to clone — backed by `Arc<SessionInner>`.
@@ -675,7 +710,11 @@ struct SessionInner {
     group_ended: AtomicBool,
     /// Windows: dropping it ends every process in it; `None` once ended.
     #[cfg(windows)]
-    job: std::sync::Mutex<Option<win32job::Job>>,
+    job: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,
+    /// Windows, a CLI process: its pipe ends and process handle for
+    /// [`Session::detach`]. Taken before stdin closes, as `fds` on Unix.
+    #[cfg(windows)]
+    handles: std::sync::Mutex<Option<[std::os::windows::io::OwnedHandle; 4]>>,
     /// Unix, a CLI process: its pipe ends for [`Session::detach`]. Taken
     /// before stdin closes, or the copy would keep the CLI from seeing EOF.
     #[cfg(unix)]
@@ -793,6 +832,9 @@ impl Session {
         // Desktop or VS Code, whose values the CLI would otherwise inherit
         // and act on. `opts.env` may override it.
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+        if opts.include_tool_use_summaries {
+            cmd.env("CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES", "1");
+        }
         if opts.tool_search {
             cmd.env("ENABLE_TOOL_SEARCH", "1");
         }
@@ -833,6 +875,19 @@ impl Session {
                 stderr.as_fd().try_clone_to_owned()?,
             ])
         };
+        #[cfg(windows)]
+        let (stdout, handles) = {
+            use std::os::windows::io::AsHandle;
+            let process = crate::win_handles::process_handle(&child)?;
+            let stdout = stdout.into_owned_handle()?;
+            let kept = [
+                stdin.as_handle().try_clone_to_owned()?,
+                stdout.try_clone()?,
+                stderr.as_handle().try_clone_to_owned()?,
+                process,
+            ];
+            (crate::win_pipe::PipeReader::new(stdout), Some(kept))
+        };
         let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
         // Exit is the child's, not stderr's EOF: a tool the CLI started can
@@ -857,6 +912,8 @@ impl Session {
             fds,
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            handles,
         };
         Self::connect(transport, opts, init, record, startup_settings).await
     }
@@ -892,6 +949,8 @@ impl Session {
             fds: None,
             #[cfg(windows)]
             job: None,
+            #[cfg(windows)]
+            handles: None,
         };
         Self::connect(transport, opts, init, record, None).await
     }
@@ -938,6 +997,8 @@ impl Session {
             fds,
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            handles,
         } = transport;
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Outbound>(256);
         let stdin_budget = Arc::new(tokio::sync::Semaphore::new(STDIN_QUEUE_BYTES));
@@ -1028,6 +1089,8 @@ impl Session {
             group_ended: AtomicBool::new(false),
             #[cfg(windows)]
             job: std::sync::Mutex::new(job),
+            #[cfg(windows)]
+            handles: std::sync::Mutex::new(handles),
             #[cfg(unix)]
             fds: std::sync::Mutex::new(fds),
             detach,
@@ -1071,6 +1134,30 @@ impl Session {
         let Some(fds) = lock(&self.0.fds).take() else {
             return Err(SessionError::NotDetachable("the session runs no CLI process of its own"));
         };
+        let detached = self.stop_driving().await?;
+        Ok((detached, fds))
+    }
+
+    /// [`Session::detach`] on Windows: the handed-over pipe ends come with a
+    /// handle to the process and the job's handle, which the adopter must
+    /// hold open (closing the job's last handle ends the CLI).
+    #[cfg(windows)]
+    pub async fn detach(&self) -> Result<(Detached, DetachedHandles)> {
+        if *self.0.state.borrow() != SessionState::Running {
+            return Err(SessionError::NotDetachable("the CLI is not running"));
+        }
+        let Some([stdin, stdout, stderr, process]) = lock(&self.0.handles).take() else {
+            return Err(SessionError::NotDetachable("the session runs no CLI process of its own"));
+        };
+        let detached = self.stop_driving().await?;
+        let job = lock(&self.0.job).take();
+        Ok((detached, DetachedHandles { stdin, stdout, stderr, process, job }))
+    }
+
+    /// The part of [`Session::detach`] both systems share: stops the reader,
+    /// the writer and the handlers, and says what the adopter needs.
+    #[cfg(any(unix, windows))]
+    async fn stop_driving(&self) -> Result<Detached> {
         self.0.closed.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + DETACH_GRACE;
         while tokio::time::Instant::now() < deadline
@@ -1096,6 +1183,7 @@ impl Session {
         };
         // Nothing may signal the CLI now: not `Drop`, not the watchdog's child handle.
         self.0.group_ended.store(true, Ordering::Release);
+        #[cfg(unix)]
         lock(&self.0.marker).take();
         for task in &self.0._tasks {
             task.abort();
@@ -1129,7 +1217,7 @@ impl Session {
                 .map(|g| g.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
             code_mode_active: lock(&self.0.fanout).code_mode_active,
         };
-        Ok((detached, fds))
+        Ok(detached)
     }
 
     /// Take over a CLI another process detached with [`Session::detach`]:
@@ -1140,13 +1228,13 @@ impl Session {
     ///
     /// The process must be a child of this one (the same process after `exec`).
     #[cfg(unix)]
-    pub async fn adopt(detached: Detached, fds: [std::os::fd::OwnedFd; 3], opts: SessionOptions) -> Result<Self> {
+    pub async fn adopt(mut detached: Detached, fds: [std::os::fd::OwnedFd; 3], opts: SessionOptions) -> Result<Self> {
         use tokio::io::AsyncReadExt;
         use tokio::net::unix::pipe;
         let kept = [fds[0].try_clone()?, fds[1].try_clone()?, fds[2].try_clone()?];
         let [stdin, stdout, stderr] = fds;
         let stdin = pipe::Sender::from_owned_fd(stdin)?;
-        let stdout = std::io::Cursor::new(detached.stdout).chain(pipe::Receiver::from_owned_fd(stdout)?);
+        let stdout = std::io::Cursor::new(std::mem::take(&mut detached.stdout)).chain(pipe::Receiver::from_owned_fd(stdout)?);
         let stderr = pipe::Receiver::from_owned_fd(stderr)?;
         let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
@@ -1179,6 +1267,13 @@ impl Session {
             marker: None,
             fds: Some(kept),
         };
+        Ok(Self::adopted(transport, detached, opts).await)
+    }
+
+    /// The part of [`Session::adopt`] both systems share: drives `transport`
+    /// with the detached session's state.
+    #[cfg(any(unix, windows))]
+    async fn adopted(transport: Transport, detached: Detached, opts: SessionOptions) -> Self {
         let session = Self::start(transport, opts, None);
         *session.0.session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner) = detached.session_id;
         session.0.next_request_id.store(detached.next_request_id, Ordering::Relaxed);
@@ -1198,7 +1293,45 @@ impl Session {
             *grants.write().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
         }
         lock(&session.0.fanout).code_mode_active = detached.code_mode_active;
-        Ok(session)
+        session
+    }
+
+    /// [`Session::adopt`] on Windows, over the handles [`Session::detach`]
+    /// returned, inherited or duplicated into this process.
+    #[cfg(windows)]
+    pub async fn adopt(mut detached: Detached, handles: DetachedHandles, opts: SessionOptions) -> Result<Self> {
+        use tokio::io::AsyncReadExt;
+        let DetachedHandles { stdin, stdout, stderr, process, job } = handles;
+        let kept = [stdin.try_clone()?, stdout.try_clone()?, stderr.try_clone()?, process.try_clone()?];
+        let stdin = tokio::fs::File::from_std(std::fs::File::from(stdin));
+        let stdout = std::io::Cursor::new(std::mem::take(&mut detached.stdout))
+            .chain(crate::win_pipe::PipeReader::new(stdout));
+        let stderr = tokio::fs::File::from_std(std::fs::File::from(stderr));
+        let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+        let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
+        // On a plain thread, as on Unix: the wait lasts as long as the CLI.
+        let (exit_tx, exit_rx) = oneshot::channel();
+        std::thread::Builder::new().name("claude-session-wait".into()).spawn(move || {
+            let _ = exit_tx.send(crate::win_handles::wait_exit(&process));
+        })?;
+        let exit = Box::pin(async move { exit_rx.await.ok().flatten() });
+        let stderr_tail = Box::pin(async move {
+            if tokio::time::timeout(STDERR_LINGER, &mut drain).await.is_err() {
+                drain.abort();
+            }
+            Vec::from(std::mem::take(&mut *lock(&tail))).join("\n")
+        });
+        let transport = Transport {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            exit,
+            stderr_tail,
+            pgid: Some(detached.pid),
+            task: None,
+            job,
+            handles: Some(kept),
+        };
+        Ok(Self::adopted(transport, detached, opts).await)
     }
 
     /// Spawn with `--resume <previous_id>`; the CLI reloads its own transcript.
@@ -1317,6 +1450,7 @@ impl Session {
             return Err(SessionError::ControlError {
                 subtype: "set_model".into(),
                 error: "model selection unknown, use set_model_and_system_prompt".into(),
+                code: None,
             });
         };
         let request = serde_json::json!({
@@ -1411,6 +1545,19 @@ impl Session {
             .map(|_| ())
     }
 
+    /// Ask a question beside the conversation, answered by a model call that
+    /// sees the conversation so far but runs no tools; a running turn carries
+    /// on. Waits up to Claude Code's own side-question deadline (11 minutes),
+    /// not `SessionOptions::control_timeout`. A refusal is a
+    /// `SessionError::ControlError` whose `code` is `side_question_busy` (as
+    /// many side calls run as the session allows) or `side_question_cancelled`.
+    /// Needs `side_question_hooks_v1`. Source: binary `side_question` handler
+    pub async fn side_question(&self, question: &SideQuestion) -> Result<SideAnswer> {
+        let body = serde_json::to_value(question)?;
+        let answer = self.request_with_timeout(&body, SIDE_QUESTION_TIMEOUT).await?;
+        Ok(serde_json::from_value(answer)?)
+    }
+
     /// Set the session's display title. Source: binary `rename_session` schema
     pub async fn rename_session(&self, title: &str) -> Result<()> {
         self.control(&serde_json::json!({ "subtype": "rename_session", "title": title })).await.map(|_| ())
@@ -1469,7 +1616,7 @@ impl Session {
         let responder = &self.0.responder;
         let servers = server_map(&sdk, Some(&external));
         let invalid = |error: &str| SessionError::ControlError {
-            subtype: "mcp_set_servers".into(), error: error.into(),
+            subtype: "mcp_set_servers".into(), error: error.into(), code: None,
         };
         if servers.as_object().map_or(0, |m| m.len()) != sdk.len() + external.len()
             || responder.mcp_servers.iter().any(|s| servers.get(&s.name).is_some())
@@ -1648,7 +1795,7 @@ impl Session {
     async fn local_mcp(
         &self, server: SdkMcpServer, method: &str, mut params: serde_json::Value, opts: McpCall,
     ) -> Result<serde_json::Value> {
-        let fail = |error: &str| SessionError::ControlError { subtype: method.into(), error: error.into() };
+        let fail = |error: &str| SessionError::ControlError { subtype: method.into(), error: error.into(), code: None };
         let timeout = opts.timeout.or(server.timeout).unwrap_or(self.0.control_timeout);
         let mut state = self.watch_state();
         let run = async {
@@ -1821,6 +1968,16 @@ impl Session {
         self.0.initialize_response.get()
     }
 
+    /// Whether the CLI listed `capability` (e.g. `quick_reply_v1`) in its
+    /// answer to initialize. `false` before that answer.
+    #[must_use]
+    pub fn supports(&self, capability: &str) -> bool {
+        self.initialize_response()
+            .and_then(|r| r.get("capabilities"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(capability)))
+    }
+
     /// Whether the CLI offers slash command `/<name>`; none does with
     /// `SessionOptions::disable_slash_commands`. A CLI that sent no command
     /// list counts as offering it.
@@ -1943,6 +2100,8 @@ impl Session {
         // A kept copy of the stdin pipe would keep the CLI from seeing EOF.
         #[cfg(unix)]
         lock(&self.0.fds).take();
+        #[cfg(windows)]
+        lock(&self.0.handles).take();
         self.0.stdin_tx.lock().await.take();
         let mut exit = self.wait_exit(CLOSE_GRACE).await;
         #[cfg(unix)]
@@ -2071,6 +2230,7 @@ impl Session {
             _ => Err(SessionError::ControlError {
                 subtype,
                 error: reply.error.unwrap_or_else(|| "unknown error".into()),
+                code: reply.error_code,
             }),
         }
     }
@@ -2146,8 +2306,8 @@ impl Drop for SessionInner {
     /// groups, then from a cleanup thread SIGKILL to whatever is left after
     /// the grace periods. The thread needs no Tokio runtime. The CLI's group
     /// is signalled even when the CLI already died, for the children it left
-    /// (MCP servers). Reading the process table blocks this thread (`ps` on
-    /// macOS): the CLI must not get SIGTERM before its tools are found, and
+    /// (MCP servers). Reading the process table blocks this thread: the CLI
+    /// must not get SIGTERM before its tools are found, and
     /// a host exiting right after the drop would end a thread doing it.
     /// Windows: the job (a field) ends what is in it when dropped.
     fn drop(&mut self) {
@@ -2365,7 +2525,7 @@ async fn drain_stderr(
 /// A job holding `process` that ends what is in it when dropped; `None`
 /// if Windows refuses (the CLI then ends with `kill_tree`).
 #[cfg(windows)]
-fn job_for(process: std::os::windows::io::RawHandle) -> Option<win32job::Job> {
+fn job_for(process: std::os::windows::io::RawHandle) -> Option<std::os::windows::io::OwnedHandle> {
     let mut limits = win32job::ExtendedLimitInfo::new();
     limits.limit_kill_on_job_close();
     let job = win32job::Job::create_with_limit_info(&limits)
@@ -2374,7 +2534,7 @@ fn job_for(process: std::os::windows::io::RawHandle) -> Option<win32job::Job> {
     job.assign_process(process as isize)
         .inspect_err(|e| tracing::warn!(error = %e, "could not put the CLI in a job"))
         .ok()?;
-    Some(job)
+    Some(crate::win_handles::own_job(job))
 }
 
 /// End the CLI and every process it started that is still its descendant

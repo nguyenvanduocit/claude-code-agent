@@ -19,6 +19,7 @@ pub struct ResourceOptions {
     /// Disk bytes read/written (all process I/O on Windows).
     pub disk: bool,
     /// Network counters where per-process attribution is available.
+    /// Starts `nettop` (macOS) or `ss` (Linux) on every sample.
     pub network: bool,
 }
 
@@ -212,6 +213,7 @@ impl ProcessMonitor {
     }
 
     /// Sample immediately, then at the given interval until exit or the consumer drops the stream.
+    /// Each tick reads the shared process table, which other samplers reuse for 100 ms.
     pub fn track(
         mut self,
         interval: Duration,

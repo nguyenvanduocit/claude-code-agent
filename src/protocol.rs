@@ -336,6 +336,15 @@ pub struct UserMessage {
     /// Pasted strings already present in the prompt at their original positions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_pastes: Vec<String>,
+    /// `Some(true)`: while the message waits behind a running turn, Claude Code
+    /// also answers it straight away with a `system`/`quick_reply` frame
+    /// ([`QuickReply`]); the turn still takes the message in as usual. Only a
+    /// message a person typed, without a slash command, gets one. Send it only
+    /// to a CLI that [supports](crate::Session::supports) `quick_reply_v1`.
+    /// Source: binary user-message `quick_reply` field (2.1.352); Claude desktop
+    /// 19.39161.1 sends it with `priority: next`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_reply: Option<bool>,
 }
 
 impl UserMessage {
@@ -358,6 +367,7 @@ impl UserMessage {
             client_composed: None,
             pasted_content: vec![],
             inline_pastes: vec![],
+            quick_reply: None,
         }
     }
 
@@ -390,6 +400,93 @@ impl UserMessage {
         self.should_query = Some(false);
         self
     }
+
+    /// Ask for a [`QuickReply`] while the message waits behind a running turn.
+    #[must_use]
+    pub fn with_quick_reply(mut self) -> Self {
+        self.quick_reply = Some(true);
+        self
+    }
+}
+
+/// Body of the `side_question` control request: a question answered beside
+/// the conversation by a model call that sees the conversation so far but runs
+/// no tools, while any running turn carries on. The conversation itself gets
+/// neither the question nor the answer. Send with `Session::side_question`.
+/// Source: Agent SDK 0.3.352 bridge.mjs `side_question` zod schema
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(tag = "subtype", rename = "side_question")]
+pub struct SideQuestion {
+    /// The question.
+    pub question: String,
+    /// Earlier side questions and their answers, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<SideExchange>,
+    /// Images that go with the question.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<SideQuestionImage>,
+    /// Uuid (at most 128 characters) of the user message this question was
+    /// typed as. Claude desktop sends it with the uuid of the `priority: next`
+    /// message it delivers to the turn. Needs `side_question_message_v1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_uuid: Option<String>,
+}
+
+impl SideQuestion {
+    /// A question with no history, images or message.
+    pub fn new(question: impl Into<String>) -> Self {
+        Self { question: question.into(), ..Self::default() }
+    }
+}
+
+/// One earlier side question and its answer, for `SideQuestion::history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideExchange {
+    /// The question.
+    pub question: String,
+    /// The answer as shown.
+    pub response: String,
+    /// The notice shown with an answer that a fallback model wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<String>,
+}
+
+/// A base64 image on a `SideQuestion`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideQuestionImage {
+    /// `image/jpeg`, `image/png`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// Base64 data, no data-URL prefix.
+    pub data: String,
+}
+
+/// Answer to a `SideQuestion`. Source: Agent SDK 0.3.352 `askSideQuestion`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[non_exhaustive]
+pub struct SideAnswer {
+    /// The answer; `None` when Claude Code produced none.
+    pub response: Option<String>,
+    /// `true`: `response` is Claude Code's stand-in text, not a model answer.
+    #[serde(default)]
+    pub synthetic: bool,
+    /// `true`: the answer was cut off before it finished.
+    #[serde(default)]
+    pub unfinished: bool,
+    /// Set when a fallback model answered after the first one refused.
+    #[serde(default)]
+    pub refusal_fallback: Option<SideRefusalFallback>,
+}
+
+/// The model switch behind a `SideAnswer`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[non_exhaustive]
+pub struct SideRefusalFallback {
+    /// Model that refused.
+    pub original_model: String,
+    /// Model that answered.
+    pub fallback_model: String,
+    /// The `content` Claude Code sent with the switch.
+    pub content: String,
 }
 
 /// A tool call the host made on the model's behalf, appended to the
@@ -783,6 +880,14 @@ pub enum InboundMessage {
     /// A user message: the echo of a host prompt (`is_replay`) or a tool result.
     #[serde(rename = "user")]
     User(InboundUserMessage),
+    /// A label for one or more earlier tool calls.
+    #[serde(rename = "tool_use_summary")]
+    ToolUseSummary {
+        /// A short description of the work.
+        summary: String,
+        /// The calls it describes, even when newer calls have already started.
+        preceding_tool_use_ids: Vec<String>,
+    },
     /// Complete assistant message block.
     #[serde(rename = "assistant")]
     Assistant(AssistantMessage),
@@ -884,6 +989,35 @@ impl SystemMessage {
     #[must_use]
     pub fn code_mode_active(&self) -> bool {
         self.tools.iter().any(|t| t == "REPL" || t == "Eval")
+    }
+}
+
+/// Claude's short answer to a user message sent with `quick_reply` while that
+/// message waits behind the running turn (`system`/`quick_reply`). Show it
+/// under the message it names. It is no part of the conversation: the turn
+/// reads the message with a note quoting this answer. Of two that name one
+/// message, as a restart can leave, the later one counts.
+/// Source: binary `system`/`quick_reply` schema (2.1.352); Claude desktop 19.39161.1
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuickReply {
+    /// Uuid of the user message answered.
+    pub message_uuid: String,
+    /// The answer, trimmed.
+    pub text: String,
+}
+
+impl QuickReply {
+    /// The quick reply behind a `system` frame; `None` for another subtype or
+    /// an empty answer.
+    pub(crate) fn from_frame(frame: &SystemMessage) -> Option<Self> {
+        if frame.subtype != "quick_reply" {
+            return None;
+        }
+        let text = |k: &str| frame.extra.get(k).and_then(serde_json::Value::as_str);
+        let message_uuid = text("message_uuid")?.to_owned();
+        let reply = text("text")?.trim();
+        (!reply.is_empty()).then(|| Self { message_uuid, text: reply.to_owned() })
     }
 }
 
@@ -1595,6 +1729,9 @@ pub struct InboundControlResponseBody {
     /// Error message on `error`.
     #[serde(default)]
     pub error: Option<String>,
+    /// Machine-readable reason on `error`, e.g. `side_question_busy`.
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 /// Input to a hook handler. Contains all event-specific fields.

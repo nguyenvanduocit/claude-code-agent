@@ -212,6 +212,7 @@ impl Session {
     /// Sample descendants when the stream is polled. The observer never keeps the CLI alive.
     /// Short-lived children can fall between samples. Replay and exited sessions end the stream.
     /// A zero interval is invalid. Sampling stops at CLI exit, which need not coincide with child exit.
+    /// Each tick reads the shared process table, which other samplers reuse for 100 ms.
     pub fn watch_children(
         &self,
         interval: Duration,

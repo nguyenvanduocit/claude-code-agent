@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::protocol::{
-    AssistantBlock, BackgroundTask, InboundMessage, InboundUserMessage, ResultMessage, TurnErrorKind,
+    AssistantBlock, BackgroundTask, InboundMessage, InboundUserMessage, QuickReply, ResultMessage, TurnErrorKind,
     UserMessage,
 };
 use crate::peer::{IncomingPrompt, PeerMessageHold};
@@ -43,6 +43,13 @@ pub enum AgentEvent {
         input: serde_json::Value,
         /// `true` for a server tool call (`server_tool_use` block).
         server: bool,
+    },
+    /// A label for earlier calls. See `SessionOptions::include_tool_use_summaries`.
+    ToolUseSummary {
+        /// A short description of the work.
+        summary: String,
+        /// The calls it describes, even when newer calls have already started.
+        preceding_tool_use_ids: Vec<String>,
     },
     /// The result of a tool call. `content` is a string or content blocks,
     /// as sent to the model; `structured` is the tool's full output when
@@ -105,6 +112,11 @@ pub enum AgentEvent {
     /// only `watch` streams carry it. Answer a held one with
     /// `Session::decide_held_peer_message`.
     PeerMessageHold(PeerMessageHold),
+    /// Claude's short answer to a message sent with
+    /// `UserMessage::with_quick_reply` while it waits behind the running turn.
+    /// A `watch` stream yields every one; a `prompt` stream only the one for
+    /// its own message.
+    QuickReply(QuickReply),
     /// Any other `system` frame (`init`, `api_retry`, `task_started`,
     /// `hook_response`, `permission_denied`, `status`, …), verbatim.
     System {
@@ -341,15 +353,21 @@ impl Agent {
     ) -> Result<AgentStream, AgentError> {
         // A hold is about the session, not about this turn, and arrives at
         // any time: leave it to `watch`, so what a prompt stream yields does
-        // not depend on when a peer wrote.
+        // not depend on when a peer wrote. A quick reply arrives during
+        // another turn; only the stream of the message it answers keeps it.
+        let uuid = message.uuid.clone();
+        let own = uuid.clone();
         let mut convert = move |msg: &InboundMessage| {
             let mut events = convert(msg);
-            events.retain(|e| !matches!(e, AgentEvent::PeerMessageHold(_)));
+            events.retain(|e| match e {
+                AgentEvent::PeerMessageHold(_) => false,
+                AgentEvent::QuickReply(q) => q.message_uuid.eq_ignore_ascii_case(&own),
+                _ => true,
+            });
             events
         };
         // Subscribe before sending so no frame of this turn is missed.
         let rx = self.session.subscribe();
-        let uuid = message.uuid.clone();
         self.session.send_prompt(&message).await?;
         // Lives as long as the stream: its duration is the turn's duration.
         let span = tracing::info_span!(
@@ -400,6 +418,18 @@ impl Agent {
                     release(&mut rx, &mut guard);
                     yield AgentEvent::Error(TurnError::cancelled());
                     break;
+                }
+
+                // The quick reply to our prompt comes while another turn
+                // runs, before our echo: it is ours whoever's turn that is.
+                if !started
+                    && let InboundMessage::System(s) = msg.as_ref()
+                    && let Some(reply) = QuickReply::from_frame(s)
+                {
+                    if reply.message_uuid.eq_ignore_ascii_case(&uuid) {
+                        yield AgentEvent::QuickReply(reply);
+                    }
+                    continue;
                 }
 
                 if !started {
@@ -596,6 +626,7 @@ pub(crate) fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
 
         InboundMessage::System(s) => match s.subtype.as_str() {
             "peer_message_hold" => PeerMessageHold::from_frame(s).map(AgentEvent::PeerMessageHold).into_iter().collect(),
+            "quick_reply" => QuickReply::from_frame(s).map(AgentEvent::QuickReply).into_iter().collect(),
             "background_tasks_changed" => {
                 let tasks = s.extra.get("tasks").cloned().unwrap_or_default();
                 match serde_json::from_value::<Vec<BackgroundTask>>(tasks) {
@@ -632,6 +663,10 @@ pub(crate) fn to_events(msg: &InboundMessage) -> Vec<AgentEvent> {
             }],
         },
 
+        InboundMessage::ToolUseSummary { summary, preceding_tool_use_ids } => vec![AgentEvent::ToolUseSummary {
+            summary: summary.clone(),
+            preceding_tool_use_ids: preceding_tool_use_ids.clone(),
+        }],
         InboundMessage::Other(data) => vec![AgentEvent::Other {
             kind: data.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string(),
             data: data.clone(),

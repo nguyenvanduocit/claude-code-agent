@@ -362,6 +362,8 @@ impl Simulator {
             fds: None,
             #[cfg(windows)]
             job: None,
+            #[cfg(windows)]
+            handles: None,
         };
         Session::connect(transport, opts, init, record, None).await
     }

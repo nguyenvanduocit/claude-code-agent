@@ -263,6 +263,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "win32job",
+ "windows-sys",
 ]
 
 [[package]]

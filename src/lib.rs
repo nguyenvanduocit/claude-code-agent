@@ -106,7 +106,8 @@
 //! }
 //! ```
 
-#![forbid(unsafe_code)]
+// `unsafe` only in `win_handles`, which allows it for the Windows calls std lacks.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -135,6 +136,10 @@ pub mod resources;
 pub mod runtime;
 pub mod session;
 pub mod transcript;
+#[cfg(windows)]
+mod win_handles;
+#[cfg(windows)]
+mod win_pipe;
 #[cfg(feature = "simulator")]
 pub mod simulator;
 
@@ -159,6 +164,8 @@ pub use proxy::Proxy;
 pub use protocol::{
     // Core messages
     Initialize, UserMessage, ContentBlock, PastedContent, Priority, ToolCall,
+    // Side questions and quick replies
+    SideQuestion, SideExchange, SideQuestionImage, SideAnswer, SideRefusalFallback, QuickReply,
     // Session settings
     Autocompact, Effort, PermissionMode, PermissionPrompts, Thinking, ThinkingDisplay,
     // Inbound
@@ -174,6 +181,8 @@ pub use protocol::{
     // Background
     BackgroundTasksRequest,
 };
+#[cfg(windows)]
+pub use session::DetachedHandles;
 pub use session::{
     BoundedEvents, CanUseTool, Detached, McpCall, OnElicitation, OnStderr, OnUserDialog, ReloadPlugins, Session, SessionError,
     SessionOptions, SettingsDelivery, SettingsSource, WeakSession,

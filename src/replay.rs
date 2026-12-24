@@ -207,6 +207,8 @@ async fn connect_recording_with(recording: Recording, opts: SessionOptions, how:
             fds: None,
             #[cfg(windows)]
             job: None,
+            #[cfg(windows)]
+            handles: None,
         };
     Session::connect(transport, opts, Initialize::default(), record, None).await
 }

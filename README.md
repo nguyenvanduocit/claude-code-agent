@@ -148,6 +148,7 @@ Set these in `SessionOptions` before spawning:
 | `resume`, `fork_session`, `continue_conversation` | Continue an earlier conversation |
 | `cwd`, `env`, `settings`, `setting_sources` | Working folder, environment and Claude Code settings |
 | `persist_session: false` | Don't save the conversation to disk |
+| `include_tool_use_summaries: true` | Ask Claude Code for optional labels describing earlier tool calls |
 | `include_partial: true` | Also receive text and thinking as they are written, as `TextDelta`/`ThinkingDelta` pieces before each whole block |
 | `extra_args` | Any other `claude` flag |
 
@@ -195,6 +196,7 @@ The existing `update_settings(local, settings)` selects local settings for `true
 | `ToolUse` | Claude calls a tool |
 | `ToolResult` | The tool's result; `structured` holds the full output, such as Bash's stdout and stderr |
 | `Subagent` | An event from a subagent Claude started |
+| `ToolUseSummary { summary, preceding_tool_use_ids }` | Match a label to calls by ID. New calls or text may arrive before the label |
 | `System`, `Other` | Everything else the CLI reports, such as retries and rate limits |
 | `Done(TurnResult)` | Finished: the answer, cost, tokens and number of turns |
 | `Error(TurnError)` | Failed; `kind` says why: `MaxTurns`, `MaxBudget`, `Api`, `Cancelled`, … |
@@ -204,6 +206,12 @@ On both `ResultMessage` and `TurnResult`, `five_hour_line_reached()` identifies 
 To get the answer as JSON, set `Initialize::json_schema`. The value arrives in `TurnResult::structured_output` (see `examples/structured_output.rs`).
 
 Claude sometimes starts a new turn by itself, for example when a background command finishes. `agent.watch()` streams every turn, including those (see `examples/watch.rs`).
+
+### Talking to Claude while it works
+
+A message sent with `Priority::Next` during a turn is taken in at the turn's next step. Add `with_quick_reply()` and Claude also answers it straight away, in one to three sentences and without tools, as `AgentEvent::QuickReply` (`message_uuid`, `text`). That message's own `prompt` stream and every `watch` stream yield it. Check `session.supports("quick_reply_v1")` first.
+
+`session.side_question(&SideQuestion::new("How is it going?"))` asks beside the conversation: a model call that sees the conversation but runs no tools answers it, the turn carries on, and neither the question nor the `SideAnswer` enters the conversation. A refusal is `SessionError::ControlError` with `code` `side_question_busy` or `side_question_cancelled`. See `examples/quick_reply.rs`.
 
 ### Messages from other sessions
 
@@ -532,6 +540,8 @@ while let Some(sample) = samples.next().await {
 ```
 
 The sampler includes the CLI PID and its visible descendants. Each counter can be switched off. CPU time is available on the first sample. CPU percentage requires two samples spaced at least `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` apart and can exceed 100% on multiple cores. Memory and I/O counters use bytes.
+
+Each tick of `track` or `watch_children` reads the machine's whole process table, a few milliseconds with ~600 processes. Samplers that tick within 100 ms of each other share one read, so the cost does not grow with the number of sessions. An interval of 1 s suits most uses; intervals under 100 ms return the same table again. `network` starts `nettop` (macOS) or `ss` (Linux) on every sample, so keep its interval at a second or more.
 
 | Platform | Process I/O | Per-process network |
 |---|---|---|
