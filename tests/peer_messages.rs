@@ -214,7 +214,9 @@ async fn direct_message() {
     assert_eq!(prompt.peer.expect("the sender").body, "Test ping B from the peer-messages work (same mode, no hold expected). No action needed.");
     assert!(matches!(next_typed(&mut events).await, AgentEvent::Text(_)));
     assert!(matches!(next_typed(&mut events).await, AgentEvent::Message { .. }));
-    assert!(matches!(next_typed(&mut events).await, AgentEvent::Error(_)));
+    // The recorded turn was refused at the weekly limit.
+    let AgentEvent::Error(error) = next_typed(&mut events).await else { panic!("expected the refusal") };
+    assert!(error.result.expect("the turn's result").usage_limit_reached());
     session.close().await;
     println!("peer_messages: a message in the same mode arrives without a hold");
 }

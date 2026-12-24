@@ -201,7 +201,7 @@ The existing `update_settings(local, settings)` selects local settings for `true
 | `Done(TurnResult)` | Finished: the answer, cost, tokens and number of turns |
 | `Error(TurnError)` | Failed; `kind` says why: `MaxTurns`, `MaxBudget`, `Api`, `Cancelled`, … |
 
-On both `ResultMessage` and `TurnResult`, `five_hour_line_reached()` identifies the five-hour limit. For a failed turn, inspect `TurnError::result` when present. Use `unchecked_reason(index)` with an index into `permission_denials` to distinguish `NoCheckInSession`, `NoVerdict`, `NobodyToAsk` and `Other(&str)`. A missing reason or out-of-range index returns `None`. On a live permission request, `CanUseToolRequest::non_blocking()` tells the host whether the CLI has already moved on.
+On both `ResultMessage` and `TurnResult`, `five_hour_line_reached()` identifies the five-hour limit, and `usage_limit_reached()` a turn the API refused because the account's usage limit is reached. For a failed turn, inspect `TurnError::result` when present. Use `unchecked_reason(index)` with an index into `permission_denials` to distinguish `NoCheckInSession`, `NoVerdict`, `NobodyToAsk` and `Other(&str)`. A missing reason or out-of-range index returns `None`. On a live permission request, `CanUseToolRequest::non_blocking()` tells the host whether the CLI has already moved on.
 
 To get the answer as JSON, set `Initialize::json_schema`. The value arrives in `TurnResult::structured_output` (see `examples/structured_output.rs`).
 

@@ -173,6 +173,8 @@ pub struct TurnResult {
     pub stop_reason: Option<String>,
     /// Why the agent loop ended (`terminal_reason`, e.g. "completed").
     pub terminal_reason: Option<String>,
+    /// What the API refused a failed call for (`api_error`, e.g. "usage_limit_reached").
+    pub api_error: Option<String>,
     /// Tool calls the permission system denied.
     pub permission_denials: Vec<serde_json::Value>,
     /// Set when the CLI started the turn itself (e.g. after a background
@@ -188,6 +190,13 @@ impl TurnResult {
     #[must_use]
     pub fn five_hour_line_reached(&self) -> bool {
         self.terminal_reason.as_deref() == Some("five_hour_line_reached")
+    }
+
+    /// Whether the API refused the turn because the account's usage limit (five-hour, weekly, …) is reached.
+    /// `rate_limit_event` does not come with every such turn; this does.
+    #[must_use]
+    pub fn usage_limit_reached(&self) -> bool {
+        self.api_error.as_deref() == Some("usage_limit_reached")
     }
 
     /// Why the denial at this index had no automatic verdict, when reported.
@@ -216,6 +225,7 @@ impl From<&ResultMessage> for TurnResult {
             model_usage: r.model_usage.clone(),
             stop_reason: r.stop_reason.clone(),
             terminal_reason: r.terminal_reason.clone(),
+            api_error: r.api_error.clone(),
             permission_denials: r.permission_denials.clone(),
             origin: r.origin.clone(),
             user_message_uuids: r.user_message_uuids.clone(),

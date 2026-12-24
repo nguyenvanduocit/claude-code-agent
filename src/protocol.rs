@@ -1289,6 +1289,9 @@ pub struct ResultMessage {
     /// Why the loop ended ("completed", …).
     #[serde(default)]
     pub terminal_reason: Option<String>,
+    /// What the API refused a failed call for, as an identifier: `"usage_limit_reached"`, `"token_revoked"`, ….
+    #[serde(default)]
+    pub api_error: Option<String>,
     /// Output matching `Initialize::json_schema`.
     #[serde(default)]
     pub structured_output: Option<serde_json::Value>,
@@ -1342,6 +1345,13 @@ impl ResultMessage {
     #[must_use]
     pub fn five_hour_line_reached(&self) -> bool {
         self.terminal_reason.as_deref() == Some("five_hour_line_reached")
+    }
+
+    /// Whether the API refused the turn because the account's usage limit (five-hour, weekly, …) is reached.
+    /// `rate_limit_event` does not come with every such turn; this does.
+    #[must_use]
+    pub fn usage_limit_reached(&self) -> bool {
+        self.api_error.as_deref() == Some("usage_limit_reached")
     }
 
     /// Why the denial at this index had no automatic verdict, when reported.
