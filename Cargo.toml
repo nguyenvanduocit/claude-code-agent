@@ -53,10 +53,6 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = ["signal", "user", "process"] }
 
-[target.'cfg(windows)'.dependencies]
-win32job = "2.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading"] }
-
 [dev-dependencies]
 tokio             = { version = "1", features = ["full"] }
 anyhow            = "1"

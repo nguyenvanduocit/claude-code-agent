@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::Initialize;
-use crate::session::{Result, Session, SessionError, SessionOptions, Transport};
+use crate::session::{Result, Session, SessionError, SessionOptions};
 
 /// A recording split into the initialize response and per-turn frames.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,25 +191,8 @@ async fn connect_recording_with(recording: Recording, opts: SessionOptions, how:
     let (host_out, host_in) = tokio::io::split(host);
     let fake = tokio::spawn(fake_cli(cli, recording, how));
     let abort = fake.abort_handle();
-    let exit = Box::pin(async move { fake.await.ok().map(|()| 0) });
-    let stderr_tail = Box::pin(async { String::new() });
-    let transport =
-        Transport {
-            stdin: Box::new(host_in),
-            stdout: Box::new(host_out),
-            exit,
-            stderr_tail,
-            pgid: None,
-            task: Some(abort),
-            #[cfg(unix)]
-            marker: None,
-            #[cfg(unix)]
-            fds: None,
-            #[cfg(windows)]
-            job: None,
-            #[cfg(windows)]
-            handles: None,
-        };
+    let exit = async move { fake.await.ok().map(|()| 0) };
+    let transport = agent_process::Process::from_streams(host_out, host_in, exit).with_task(abort);
     Session::connect(transport, opts, Initialize::default(), record, None).await
 }
 

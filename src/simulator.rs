@@ -39,7 +39,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{oneshot, watch, Notify};
 
 use crate::protocol::Initialize;
-use crate::session::{Result, Session, SessionOptions, Transport};
+use crate::session::{Result, Session, SessionOptions};
 
 /// What the simulated CLI does, as data. Deserializes from JSON; every
 /// field is optional.
@@ -349,22 +349,8 @@ impl Simulator {
         let sim = self.clone();
         let task = tokio::spawn(async move { sim.serve(cli_in, cli_out).await });
         let abort = task.abort_handle();
-        let transport = Transport {
-            stdin: Box::new(host_in),
-            stdout: Box::new(host_out),
-            exit: Box::pin(async move { task.await.ok() }),
-            stderr_tail: Box::pin(async { String::new() }),
-            pgid: None,
-            task: Some(abort),
-            #[cfg(unix)]
-            marker: None,
-            #[cfg(unix)]
-            fds: None,
-            #[cfg(windows)]
-            job: None,
-            #[cfg(windows)]
-            handles: None,
-        };
+        let transport =
+            agent_process::Process::from_streams(host_out, host_in, async move { task.await.ok() }).with_task(abort);
         Session::connect(transport, opts, init, record, None).await
     }
 

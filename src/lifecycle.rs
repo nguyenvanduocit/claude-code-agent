@@ -14,18 +14,7 @@ use crate::protocol::{InboundMessage, SystemMessage};
 pub use sysinfo::ProcessStatus;
 
 /// Lifecycle of the CLI transport, including replay sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionState {
-    /// The transport is running.
-    Running,
-    /// Shutdown has been requested.
-    Closing,
-    /// The CLI exited or the replay ended.
-    Exited {
-        /// Exit code if available. A signal on Unix has no numeric exit code here.
-        code: Option<i32>,
-    },
-}
+pub use agent_process::ProcessState as SessionState;
 
 /// One observed descendant. PID and start time together identify a sampled process.
 #[derive(Debug, Clone, PartialEq, Eq)]

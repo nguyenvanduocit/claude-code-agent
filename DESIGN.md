@@ -167,12 +167,12 @@ Set `ENABLE_TOOL_SEARCH=1` in subprocess env to activate. Distinct from Code Mod
 
 ```
 claude-code-agent/
+├── crates/agent-process/  # spawn, process tree, pipes, line framing, close, detach, adopt
 ├── src/
 │   ├── lib.rs
 │   ├── auth.rs          # interactive CLI login and status
 │   ├── protocol.rs      # wire types (control envelopes, frames, hook I/O)
-│   ├── session.rs       # process transport + reader/writer/watchdog, answers control requests
-│   ├── process_tree.rs  # Unix: process groups of the CLI's descendants, from the process table
+│   ├── session.rs       # Claude protocol over agent-process: reader loop, control requests
 │   ├── agent.rs         # one prompt → AgentEvent stream, tracing span per turn
 │   ├── hooks.rs         # HookRegistry: async closures → initialize `hooks` + hook_callback
 │   ├── mcp.rs           # in-process MCP servers (SdkMcpServer, SdkTool) via mcp_message
@@ -267,7 +267,7 @@ The CLI runs in its own process group (`process_group(0)`); children it starts p
 each with Node's `detached: true`, in a process group of its own (verified live: a
 foreground Bash tool survived a group-only kill). While the CLI runs they are its
 descendants, so `close()` reads the process table (`/proc` on Linux, `ps` elsewhere;
-`process_tree.rs`) and collects the groups of every descendant: before closing stdin,
+`crates/agent-process/src/process_tree.rs`) and collects the groups of every descendant: before closing stdin,
 since an exited CLI's tools lose their parent link, and again before each signal.
 
 `close()` closes stdin and waits up to 5 s for the CLI to exit; a CLI kept alive by

@@ -10,22 +10,22 @@
 //! Wire protocol verified against `claude_agent_sdk` 0.1.48
 //! (_internal/query.py, _`internal/transport/subprocess_cli.py`) and a live
 //! Claude Code 2.1.329 binary.
-use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
+
+use agent_process::{LineReader, LineWriter, Next, Process, SendError, StderrSink, Supervisor, WeakLineWriter};
 
 use crate::hooks::HookRegistry;
 use crate::mcp::{server_map, CallRegistration, SdkMcpServer};
@@ -155,28 +155,6 @@ fn waits_for_person(line: &str) -> bool {
     })
 }
 
-fn mark_closing(state: &watch::Sender<SessionState>) {
-    state.send_if_modified(|current| {
-        if *current != SessionState::Running { return false; }
-        *current = SessionState::Closing;
-        true
-    });
-}
-
-const STDERR_TAIL_LINES: usize = 40;
-/// Longest stderr line kept in the tail.
-const STDERR_TAIL_LINE_BYTES: usize = 8 * 1024;
-/// Longest stderr line read; the rest of a longer one is discarded, so
-/// `on_stderr` gets its first 64 KiB.
-const STDERR_LINE_BYTES: usize = 64 * 1024;
-/// After the CLI exits, how long stderr may still deliver its last lines.
-const STDERR_LINGER: Duration = Duration::from_millis(500);
-/// After the CLI's exit is recorded, how long stdout may stay silent before
-/// the reader stops: a process the CLI started can hold the pipe open.
-const STDOUT_LINGER: Duration = Duration::from_millis(100);
-/// How long tool process groups get between SIGTERM and SIGKILL.
-#[cfg(unix)]
-const GROUP_GRACE: Duration = Duration::from_secs(2);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Consecutive runtime MCP updates of unknown outcome a session accepts.
 const MAX_UNCERTAIN_MCP_UPDATES: usize = 3;
@@ -605,44 +583,6 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 type Pending = DashMap<String, oneshot::Sender<InboundControlResponseBody>>;
 
-/// How the CLI ended, recorded by the watchdog.
-#[derive(Debug, Clone)]
-pub(crate) struct ExitInfo {
-    pub(crate) code: Option<i32>,
-    pub(crate) stderr: String,
-}
-
-/// Byte streams of a running CLI — a real subprocess or a replay.
-pub(crate) struct Transport {
-    pub(crate) stdin: Box<dyn AsyncWrite + Unpin + Send>,
-    pub(crate) stdout: Box<dyn AsyncRead + Unpin + Send>,
-    /// Resolves with the exit code when the CLI has exited.
-    pub(crate) exit: Pin<Box<dyn Future<Output = Option<i32>> + Send>>,
-    /// Polled after `exit`: the last stderr lines.
-    pub(crate) stderr_tail: Pin<Box<dyn Future<Output = String> + Send>>,
-    /// Unix: process group of the CLI and everything it started (Bash
-    /// tools, …). Windows: the CLI's pid, root of its process tree.
-    pub(crate) pgid: Option<i32>,
-    /// A CLI running in this process (the simulator, a replay): aborting
-    /// its task is what a signal is to a process.
-    pub(crate) task: Option<tokio::task::AbortHandle>,
-    #[cfg(unix)]
-    pub(crate) marker: Option<crate::process_tree::SessionMarker>,
-    /// Unix, a CLI process: copies of its stdin, stdout and stderr pipe ends,
-    /// kept so [`Session::detach`] can hand the running CLI to another process.
-    #[cfg(unix)]
-    pub(crate) fds: Option<[std::os::fd::OwnedFd; 3]>,
-    /// Windows: a job holding the CLI and every process it starts; closing
-    /// its last handle ends them.
-    #[cfg(windows)]
-    pub(crate) job: Option<std::os::windows::io::OwnedHandle>,
-    /// Windows, a CLI process: copies of its stdin, stdout and stderr pipe
-    /// ends and a handle to the process, kept so [`Session::detach`] can hand
-    /// the running CLI to another process.
-    #[cfg(windows)]
-    pub(crate) handles: Option<[std::os::windows::io::OwnedHandle; 4]>,
-}
-
 /// A live Claude Code session. Cheap to clone — backed by `Arc<SessionInner>`.
 ///
 /// Handlers in `SessionOptions` (`can_use_tool`, hooks, …) are owned by the
@@ -675,22 +615,19 @@ enum ModelSelection {
 }
 
 struct SessionInner {
+    /// The CLI process. Declared before `writer`: fields drop in declaration
+    /// order, and the tools are found before stdin closes.
+    supervisor: Supervisor,
+    /// Closed by `close()` and `detach()`; dropping it closes the CLI's stdin.
+    writer: LineWriter,
+    reader: JoinHandle<()>,
     /// Current session id; every `system` frame carries it and `/clear`
     /// starts a new one.
     session_id: Arc<RwLock<Option<String>>>,
-    /// `None` after `close()`; dropping the last sender ends the writer task,
-    /// which closes the CLI's stdin.
-    stdin_tx: Mutex<Option<mpsc::Sender<Outbound>>>,
     fanout: Arc<std::sync::Mutex<Fanout>>,
     /// Host-initiated control requests awaiting a `control_response`.
     pending: Arc<Pending>,
     next_request_id: AtomicU64,
-    state: watch::Sender<SessionState>,
-    exit: watch::Receiver<Option<ExitInfo>>,
-    pgid: Option<i32>,
-    task: Option<tokio::task::AbortHandle>,
-    #[cfg(unix)]
-    marker: std::sync::Mutex<Option<crate::process_tree::SessionMarker>>,
     include_partial: bool,
     initialize_response: OnceLock<serde_json::Value>,
     cli_version: OnceLock<String>,
@@ -706,35 +643,13 @@ struct SessionInner {
     reader_done: watch::Receiver<bool>,
     /// The host called `close()`: errors read `Closed`, not `ProcessExited`.
     closed: AtomicBool,
-    /// `close()` has ended the CLI and what it started; `Drop` skips it.
-    group_ended: AtomicBool,
-    /// Windows: dropping it ends every process in it; `None` once ended.
-    #[cfg(windows)]
-    job: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,
-    /// Windows, a CLI process: its pipe ends and process handle for
-    /// [`Session::detach`]. Taken before stdin closes, as `fds` on Unix.
-    #[cfg(windows)]
-    handles: std::sync::Mutex<Option<[std::os::windows::io::OwnedHandle; 4]>>,
-    /// Unix, a CLI process: its pipe ends for [`Session::detach`]. Taken
-    /// before stdin closes, or the copy would keep the CLI from seeing EOF.
-    #[cfg(unix)]
-    fds: std::sync::Mutex<Option<[std::os::fd::OwnedFd; 3]>>,
-    /// Tells the reader to stop for [`Session::detach`].
-    detach: watch::Sender<bool>,
-    /// The reader's unread stdout bytes, once it stopped for a detach.
-    unread: std::sync::Mutex<Option<oneshot::Receiver<Vec<u8>>>>,
-    /// `true` once the writer has written every queued frame and stopped.
-    writer_done: watch::Receiver<bool>,
-    /// Reader, writer and watchdog.
-    _tasks: [JoinHandle<()>; 3],
 }
 
 /// What the reader task needs to answer CLI control requests.
 struct Responder {
     /// Weak: only the Session keeps stdin open, so dropping or closing the
     /// Session ends the CLI even while the reader task is still running.
-    stdin_tx: mpsc::WeakSender<Outbound>,
-    stdin_budget: Arc<tokio::sync::Semaphore>,
+    stdin: WeakLineWriter,
     hooks: HookRegistry,
     can_use_tool: Option<CanUseTool>,
     on_elicitation: Option<OnElicitation>,
@@ -844,78 +759,26 @@ impl Session {
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false); // close() / Drop end the whole process group instead
-        // Own process group: tools the CLI starts (Bash, background tasks)
-        // join it, so close() and Drop can end them too.
-        #[cfg(unix)]
-        cmd.process_group(0);
-
         // Before spawning, so a bad path leaves no process behind.
         let record = open_record(&opts).await?;
-        #[cfg(unix)]
-        let marker = Some(crate::process_tree::SessionMarker::install(&mut cmd, &opts)?);
-        let mut child = cmd.spawn()?;
-        let pgid = child.id().and_then(|id| i32::try_from(id).ok());
-        #[cfg(windows)]
-        let job = child.raw_handle().and_then(job_for);
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err(SessionError::Io(std::io::Error::other("subprocess pipes missing")));
-        };
-        #[cfg(unix)]
-        let fds = {
-            use std::os::fd::AsFd;
-            Some([
-                stdin.as_fd().try_clone_to_owned()?,
-                stdout.as_fd().try_clone_to_owned()?,
-                stderr.as_fd().try_clone_to_owned()?,
-            ])
-        };
-        #[cfg(windows)]
-        let (stdout, handles) = {
-            use std::os::windows::io::AsHandle;
-            let process = crate::win_handles::process_handle(&child)?;
-            let stdout = stdout.into_owned_handle()?;
-            let kept = [
-                stdin.as_handle().try_clone_to_owned()?,
-                stdout.try_clone()?,
-                stderr.as_handle().try_clone_to_owned()?,
-                process,
-            ];
-            (crate::win_pipe::PipeReader::new(stdout), Some(kept))
-        };
-        let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-        let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
-        // Exit is the child's, not stderr's EOF: a tool the CLI started can
-        // inherit stderr and hold it open after the CLI is gone.
-        let exit = Box::pin(async move { child.wait().await.ok().and_then(|s| s.code()) });
-        let stderr_tail = Box::pin(async move {
-            if tokio::time::timeout(STDERR_LINGER, &mut drain).await.is_err() {
-                drain.abort();
-            }
-            Vec::from(std::mem::take(&mut *lock(&tail))).join("\n")
+        #[cfg(target_os = "macos")]
+        let shell_marker = opts.track_shell_children.then_some(agent_process::ShellMarkerEnv {
+            prefix_env: "CLAUDE_CODE_SHELL_PREFIX",
+            path_env: "CLAUDE_CODE_AGENT_FD",
+            file_prefix: "claude-shell-",
         });
-        let transport = Transport {
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-            exit,
-            stderr_tail,
-            pgid,
-            task: None,
-            #[cfg(unix)]
-            marker,
-            #[cfg(unix)]
-            fds,
-            #[cfg(windows)]
-            job,
-            #[cfg(windows)]
-            handles,
-        };
-        Self::connect(transport, opts, init, record, startup_settings).await
+        #[cfg(not(target_os = "macos"))]
+        let shell_marker = None;
+        let process = agent_process::spawn(
+            cmd,
+            agent_process::SpawnConfig {
+                scope_env: "CLAUDE_CODE_AGENT_PROCESS_SCOPE",
+                env_cleared: opts.clear_env,
+                shell_marker,
+                on_stderr: stderr_sink(&opts),
+            },
+        )?;
+        Self::connect(process, opts, init, record, startup_settings).await
     }
 
     /// Run a session over byte streams the host opened itself, for a CLI
@@ -936,36 +799,21 @@ impl Session {
         E: Future<Output = Option<i32>> + Send + 'static,
     {
         let record = open_record(&opts).await?;
-        let transport = Transport {
-            stdin: Box::new(input),
-            stdout: Box::new(output),
-            exit: Box::pin(exit),
-            stderr_tail: Box::pin(async { String::new() }),
-            pgid: None,
-            task: None,
-            #[cfg(unix)]
-            marker: None,
-            #[cfg(unix)]
-            fds: None,
-            #[cfg(windows)]
-            job: None,
-            #[cfg(windows)]
-            handles: None,
-        };
-        Self::connect(transport, opts, init, record, None).await
+        let process = Process::from_streams(output, input, exit);
+        Self::connect(process, opts, init, record, None).await
     }
 
     /// Run the session over an already-started CLI (process or replay) and
     /// complete the initialize handshake.
     pub(crate) async fn connect(
-        transport: Transport,
+        process: Process,
         opts: SessionOptions,
         mut init: Initialize,
         record: Option<tokio::fs::File>,
         startup_settings: Option<serde_json::Value>,
     ) -> Result<Self> {
         init.hooks = opts.hooks.initialize_config();
-        let session = Self::start(transport, opts, record);
+        let session = Self::start(process, opts, record);
         let body = serde_json::to_value(&init)?;
         let mut body = with_subtype(body, "initialize");
         let require_confirmation = startup_settings.is_some();
@@ -983,61 +831,16 @@ impl Session {
     }
 
     /// Run the session's reader, writer and watchdog over `transport`, without the handshake.
-    fn start(transport: Transport, opts: SessionOptions, record: Option<tokio::fs::File>) -> Self {
-        let Transport {
-            stdin,
-            stdout,
-            exit: exit_fut,
-            stderr_tail,
-            pgid,
-            task,
-            #[cfg(unix)]
-            marker,
-            #[cfg(unix)]
-            fds,
-            #[cfg(windows)]
-            job,
-            #[cfg(windows)]
-            handles,
-        } = transport;
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Outbound>(256);
-        let stdin_budget = Arc::new(tokio::sync::Semaphore::new(STDIN_QUEUE_BYTES));
+    fn start(process: Process, opts: SessionOptions, record: Option<tokio::fs::File>) -> Self {
+        let (supervisor, writer, lines) = process.start(opts.max_frame_bytes, CLOSE_GRACE);
         let fanout = Arc::new(std::sync::Mutex::new(Fanout::default()));
         let session_id = Arc::new(RwLock::new(None));
         let pending: Arc<Pending> = Arc::new(DashMap::new());
-        let (state, _) = watch::channel(SessionState::Running);
-        let (exit_tx, exit_rx) = watch::channel(None);
         let (reader_done_tx, reader_done) = watch::channel(false);
         let prompts = Arc::new(PromptsInFlight::default());
-        let (detach, detach_rx) = watch::channel(false);
-        let (unread_tx, unread_rx) = oneshot::channel();
-        let (writer_done_tx, writer_done) = watch::channel(false);
-
-        let writer = tokio::spawn(async move {
-            let mut w = BufWriter::new(stdin);
-            while let Some(Outbound { bytes, _budget }) = stdin_rx.recv().await {
-                if w.write_all(&bytes).await.is_err()
-                    || w.write_all(b"\n").await.is_err()
-                    || w.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            let _ = w.shutdown().await;
-            let _ = writer_done_tx.send(true);
-        });
-
-        let state2 = state.clone();
-        let watchdog = tokio::spawn(async move {
-            let code = exit_fut.await;
-            state2.send_replace(SessionState::Exited { code });
-            let stderr = stderr_tail.await;
-            let _ = exit_tx.send(Some(ExitInfo { code, stderr }));
-        });
 
         let responder = Arc::new(Responder {
-            stdin_tx: stdin_tx.downgrade(),
-            stdin_budget,
+            stdin: writer.downgrade(),
             hooks: opts.hooks.clone(),
             can_use_tool: opts.can_use_tool.clone(),
             on_elicitation: opts.on_elicitation.clone(),
@@ -1049,32 +852,24 @@ impl Session {
             in_flight: DashMap::new(),
             session_id: session_id.clone(),
         });
-        let reader = tokio::spawn(read_loop(stdout, Reader {
+        let reader = tokio::spawn(read_loop(lines, Reader {
             record,
-            exit: exit_rx.clone(),
             fanout: fanout.clone(),
             session_id: session_id.clone(),
             pending: pending.clone(),
             prompts: prompts.clone(),
             responder: responder.clone(),
             done: reader_done_tx,
-            max_frame: opts.max_frame_bytes,
-            detach: detach_rx,
-            unread: Some(unread_tx),
         }));
 
         Session(Arc::new(SessionInner {
+            supervisor,
+            writer,
+            reader,
             session_id,
-            stdin_tx: Mutex::new(Some(stdin_tx)),
             fanout,
             pending,
             next_request_id: AtomicU64::new(0),
-            state,
-            exit: exit_rx,
-            pgid,
-            task,
-            #[cfg(unix)]
-            marker: std::sync::Mutex::new(marker),
             include_partial: opts.include_partial,
             initialize_response: OnceLock::new(),
             cli_version: OnceLock::new(),
@@ -1086,17 +881,6 @@ impl Session {
             prompts,
             reader_done,
             closed: AtomicBool::new(false),
-            group_ended: AtomicBool::new(false),
-            #[cfg(windows)]
-            job: std::sync::Mutex::new(job),
-            #[cfg(windows)]
-            handles: std::sync::Mutex::new(handles),
-            #[cfg(unix)]
-            fds: std::sync::Mutex::new(fds),
-            detach,
-            unread: std::sync::Mutex::new(Some(unread_rx)),
-            writer_done,
-            _tasks: [reader, writer, watchdog],
         }))
     }
 
@@ -1128,10 +912,10 @@ impl Session {
     /// [`SessionError::Closed`] and dropping it signals nothing.
     #[cfg(unix)]
     pub async fn detach(&self) -> Result<(Detached, [std::os::fd::OwnedFd; 3])> {
-        if *self.0.state.borrow() != SessionState::Running {
+        if self.0.supervisor.state() != SessionState::Running {
             return Err(SessionError::NotDetachable("the CLI is not running"));
         }
-        let Some(fds) = lock(&self.0.fds).take() else {
+        let Some(fds) = self.0.supervisor.take_handover() else {
             return Err(SessionError::NotDetachable("the session runs no CLI process of its own"));
         };
         let detached = self.stop_driving().await?;
@@ -1143,14 +927,14 @@ impl Session {
     /// hold open (closing the job's last handle ends the CLI).
     #[cfg(windows)]
     pub async fn detach(&self) -> Result<(Detached, DetachedHandles)> {
-        if *self.0.state.borrow() != SessionState::Running {
+        if self.0.supervisor.state() != SessionState::Running {
             return Err(SessionError::NotDetachable("the CLI is not running"));
         }
-        let Some([stdin, stdout, stderr, process]) = lock(&self.0.handles).take() else {
+        let Some([stdin, stdout, stderr, process]) = self.0.supervisor.take_handover() else {
             return Err(SessionError::NotDetachable("the session runs no CLI process of its own"));
         };
         let detached = self.stop_driving().await?;
-        let job = lock(&self.0.job).take();
+        let job = self.0.supervisor.take_job();
         Ok((detached, DetachedHandles { stdin, stdout, stderr, process, job }))
     }
 
@@ -1166,29 +950,13 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let carried: Vec<String> = self.0.responder.in_flight.iter().map(|e| e.value().1.clone()).collect();
-        // The writer drains what is queued and stops; the kept copy of stdin
-        // keeps the pipe open for the adopter.
-        self.0.stdin_tx.lock().await.take();
-        let mut writer_done = self.0.writer_done.clone();
-        let _ = tokio::time::timeout(DETACH_GRACE, writer_done.wait_for(|d| *d)).await;
-        let unread = lock(&self.0.unread).take();
-        let _ = self.0.detach.send(true);
-        let unread = match unread {
-            Some(rx) => tokio::time::timeout(DETACH_GRACE, rx).await.ok().and_then(|r| r.ok()),
-            None => None,
-        };
-        let Some(unread) = unread else {
-            // The reader is gone: the CLI's stdout ended, and so did the CLI.
-            return Err(SessionError::NotDetachable("the CLI's output ended"));
-        };
-        // Nothing may signal the CLI now: not `Drop`, not the watchdog's child handle.
-        self.0.group_ended.store(true, Ordering::Release);
-        #[cfg(unix)]
-        lock(&self.0.marker).take();
-        for task in &self.0._tasks {
-            task.abort();
-        }
-        mark_closing(&self.0.state);
+        let unread = self
+            .0
+            .supervisor
+            .detach(&self.0.writer, DETACH_GRACE)
+            .await
+            .map_err(|_| SessionError::NotDetachable("the CLI's output ended"))?;
+        self.0.reader.abort();
         let mut stdout = Vec::new();
         for line in carried {
             stdout.extend_from_slice(line.as_bytes());
@@ -1200,7 +968,7 @@ impl Session {
             ModelSelection::Unknown => None,
         };
         let detached = Detached {
-            pid: self.0.pgid.ok_or(SessionError::NotDetachable("the CLI's pid is unknown"))?,
+            pid: self.0.supervisor.pid().ok_or(SessionError::NotDetachable("the CLI's pid is unknown"))?,
             stdout,
             session_id: self.session_id(),
             next_request_id: self.0.next_request_id.load(Ordering::Relaxed),
@@ -1229,52 +997,16 @@ impl Session {
     /// The process must be a child of this one (the same process after `exec`).
     #[cfg(unix)]
     pub async fn adopt(mut detached: Detached, fds: [std::os::fd::OwnedFd; 3], opts: SessionOptions) -> Result<Self> {
-        use tokio::io::AsyncReadExt;
-        use tokio::net::unix::pipe;
-        let kept = [fds[0].try_clone()?, fds[1].try_clone()?, fds[2].try_clone()?];
-        let [stdin, stdout, stderr] = fds;
-        let stdin = pipe::Sender::from_owned_fd(stdin)?;
-        let stdout = std::io::Cursor::new(std::mem::take(&mut detached.stdout)).chain(pipe::Receiver::from_owned_fd(stdout)?);
-        let stderr = pipe::Receiver::from_owned_fd(stderr)?;
-        let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-        let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
-        let pid = detached.pid;
-        // On a plain thread: a runtime waits for its blocking pool when it shuts
-        // down, and this wait lasts as long as the CLI, across the next `exec`.
-        let (exit_tx, exit_rx) = oneshot::channel();
-        std::thread::Builder::new().name("claude-session-wait".into()).spawn(move || {
-            use nix::sys::wait::{waitpid, WaitStatus};
-            let code = match waitpid(nix::unistd::Pid::from_raw(pid), None) {
-                Ok(WaitStatus::Exited(_, code)) => Some(code),
-                _ => None,
-            };
-            let _ = exit_tx.send(code);
-        })?;
-        let exit = Box::pin(async move { exit_rx.await.ok().flatten() });
-        let stderr_tail = Box::pin(async move {
-            if tokio::time::timeout(STDERR_LINGER, &mut drain).await.is_err() {
-                drain.abort();
-            }
-            Vec::from(std::mem::take(&mut *lock(&tail))).join("\n")
-        });
-        let transport = Transport {
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-            exit,
-            stderr_tail,
-            pgid: Some(pid),
-            task: None,
-            marker: None,
-            fds: Some(kept),
-        };
-        Ok(Self::adopted(transport, detached, opts).await)
+        let stdout = std::mem::take(&mut detached.stdout);
+        let process = agent_process::adopt(detached.pid, stdout, fds, stderr_sink(&opts))?;
+        Ok(Self::adopted(process, detached, opts).await)
     }
 
-    /// The part of [`Session::adopt`] both systems share: drives `transport`
+    /// The part of [`Session::adopt`] both systems share: drives `process`
     /// with the detached session's state.
     #[cfg(any(unix, windows))]
-    async fn adopted(transport: Transport, detached: Detached, opts: SessionOptions) -> Self {
-        let session = Self::start(transport, opts, None);
+    async fn adopted(process: Process, detached: Detached, opts: SessionOptions) -> Self {
+        let session = Self::start(process, opts, None);
         *session.0.session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner) = detached.session_id;
         session.0.next_request_id.store(detached.next_request_id, Ordering::Relaxed);
         if let Some(init) = detached.initialize_response {
@@ -1300,38 +1032,11 @@ impl Session {
     /// returned, inherited or duplicated into this process.
     #[cfg(windows)]
     pub async fn adopt(mut detached: Detached, handles: DetachedHandles, opts: SessionOptions) -> Result<Self> {
-        use tokio::io::AsyncReadExt;
         let DetachedHandles { stdin, stdout, stderr, process, job } = handles;
-        let kept = [stdin.try_clone()?, stdout.try_clone()?, stderr.try_clone()?, process.try_clone()?];
-        let stdin = tokio::fs::File::from_std(std::fs::File::from(stdin));
-        let stdout = std::io::Cursor::new(std::mem::take(&mut detached.stdout))
-            .chain(crate::win_pipe::PipeReader::new(stdout));
-        let stderr = tokio::fs::File::from_std(std::fs::File::from(stderr));
-        let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-        let mut drain = tokio::spawn(drain_stderr(stderr, opts.on_stderr.clone(), tail.clone()));
-        // On a plain thread, as on Unix: the wait lasts as long as the CLI.
-        let (exit_tx, exit_rx) = oneshot::channel();
-        std::thread::Builder::new().name("claude-session-wait".into()).spawn(move || {
-            let _ = exit_tx.send(crate::win_handles::wait_exit(&process));
-        })?;
-        let exit = Box::pin(async move { exit_rx.await.ok().flatten() });
-        let stderr_tail = Box::pin(async move {
-            if tokio::time::timeout(STDERR_LINGER, &mut drain).await.is_err() {
-                drain.abort();
-            }
-            Vec::from(std::mem::take(&mut *lock(&tail))).join("\n")
-        });
-        let transport = Transport {
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-            exit,
-            stderr_tail,
-            pgid: Some(detached.pid),
-            task: None,
-            job,
-            handles: Some(kept),
-        };
-        Ok(Self::adopted(transport, detached, opts).await)
+        let unread = std::mem::take(&mut detached.stdout);
+        let pipes = [stdin, stdout, stderr, process];
+        let process = agent_process::adopt(detached.pid, unread, pipes, job, stderr_sink(&opts))?;
+        Ok(Self::adopted(process, detached, opts).await)
     }
 
     /// Spawn with `--resume <previous_id>`; the CLI reloads its own transcript.
@@ -1342,11 +1047,10 @@ impl Session {
 
     /// Send a raw JSON line to the subprocess stdin.
     pub async fn send<T: serde::Serialize>(&self, msg: &T) -> Result<()> {
-        if *self.0.state.borrow() != SessionState::Running {
+        if self.0.supervisor.state() != SessionState::Running {
             return Err(self.dead_error().await);
         }
-        let tx = self.0.stdin_tx.lock().await.clone().ok_or(SessionError::Closed)?;
-        enqueue(&tx, &self.0.responder.stdin_budget, msg).await
+        self.0.writer.send(msg).await.map_err(send_error)
     }
 
     /// Send a host → CLI control request and wait for its response payload.
@@ -1904,13 +1608,13 @@ impl Session {
     /// Current lifecycle state and subsequent changes. Observers can outlive the session.
     /// A slow receiver sees the latest state even if it missed Closing.
     pub fn watch_state(&self) -> watch::Receiver<SessionState> {
-        self.0.state.subscribe()
+        self.0.supervisor.watch_state()
     }
 
     /// Process id of the CLI (`None` for a replay).
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.0.pgid.and_then(|p| u32::try_from(p).ok())
+        self.0.supervisor.pid().and_then(|p| u32::try_from(p).ok())
     }
 
     /// Whether the latest system init frame advertised REPL or Eval.
@@ -2063,7 +1767,7 @@ impl Session {
     /// Whether the subprocess is still running.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        *self.0.state.borrow() == SessionState::Running
+        self.0.supervisor.state() == SessionState::Running
     }
 
     /// End the session: close stdin and give the CLI 5 s to exit, then
@@ -2085,85 +1789,11 @@ impl Session {
 
     async fn close_here(&self) -> Option<i32> {
         self.0.closed.store(true, Ordering::Release);
-        mark_closing(&self.0.state);
-        #[cfg(unix)]
-        let pgid = self.0.pgid;
-        // Before stdin closes: once the CLI exits, its tools lose the parent
-        // link that finds them. Not for a CLI already reaped: its pid may
-        // belong to another process by now.
-        #[cfg(unix)]
-        let mut groups = if matches!(*self.0.state.borrow(), SessionState::Exited { .. }) {
-            vec![]
-        } else {
-            blocking(move || tool_groups(pgid)).await
-        };
-        // A kept copy of the stdin pipe would keep the CLI from seeing EOF.
-        #[cfg(unix)]
-        lock(&self.0.fds).take();
-        #[cfg(windows)]
-        lock(&self.0.handles).take();
-        self.0.stdin_tx.lock().await.take();
-        let mut exit = self.wait_exit(CLOSE_GRACE).await;
-        #[cfg(unix)]
-        for signal in [nix::sys::signal::Signal::SIGTERM, nix::sys::signal::Signal::SIGKILL] {
-            if exit.is_some() {
-                break;
-            }
-            for group in blocking(move || tool_groups(pgid)).await {
-                if !groups.contains(&group) {
-                    groups.push(group);
-                }
-            }
-            self.signal_group(signal);
-            exit = self.wait_exit(CLOSE_GRACE).await;
-        }
-        // The CLI's own group holds the children it left running (MCP
-        // servers, background tasks).
-        #[cfg(unix)]
-        {
-            groups.extend(pgid);
-            let marker = lock(&self.0.marker).take();
-            blocking(move || end_groups(&groups, marker.as_ref())).await;
-        }
-        // The job holds the CLI, if still running, and what it left running.
-        #[cfg(windows)]
-        {
-            let job = lock(&self.0.job).take();
-            if job.is_none() && exit.is_none() {
-                let pid = self.0.pgid;
-                blocking(move || kill_tree(pid)).await;
-                if let Some(task) = &self.0.task {
-                    task.abort();
-                }
-            }
-            drop(job);
-            if exit.is_none() {
-                exit = self.wait_exit(CLOSE_GRACE).await;
-            }
-        }
-        self.0.group_ended.store(true, Ordering::Release);
+        let exit = self.0.supervisor.close(&self.0.writer).await;
         // Let the reader finish the last lines (and the recording).
         let mut done = self.0.reader_done.clone();
         let _ = tokio::time::timeout(CLOSE_GRACE, done.wait_for(|d| *d)).await;
         exit.and_then(|e| e.code)
-    }
-
-    async fn wait_exit(&self, timeout: Duration) -> Option<ExitInfo> {
-        let mut rx = self.0.exit.clone();
-        let waited = tokio::time::timeout(timeout, async {
-            rx.wait_for(Option::is_some).await.ok().and_then(|info| info.clone())
-        })
-        .await;
-        waited.ok().flatten()
-    }
-
-    #[cfg(unix)]
-    fn signal_group(&self, signal: nix::sys::signal::Signal) {
-        if let Some(pgid) = self.0.pgid {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal);
-        } else if let Some(task) = &self.0.task {
-            task.abort();
-        }
     }
 
     // ── internals ────────────────────────────────────────────────────────────
@@ -2241,51 +1871,22 @@ impl Session {
             return SessionError::Closed;
         }
         // The watchdog records the exit right after stdout/stderr close.
-        match self.wait_exit(Duration::from_secs(1)).await {
-            Some(ExitInfo { code, stderr }) => SessionError::ProcessExited { code, stderr },
+        match self.0.supervisor.wait_exit(Duration::from_secs(1)).await {
+            Some(agent_process::ExitInfo { code, stderr }) => SessionError::ProcessExited { code, stderr },
             None => SessionError::Closed,
         }
     }
 }
 
-/// A frame queued for the CLI's stdin, with its share of the byte budget.
-struct Outbound {
-    bytes: Vec<u8>,
-    _budget: tokio::sync::OwnedSemaphorePermit,
-}
-
-/// Bytes that may wait in a session's stdin queue. The queue also holds at
-/// most 256 frames, but frames differ in size by orders of magnitude.
-const STDIN_QUEUE_BYTES: usize = 64 << 20;
-
-/// Counts the bytes of a serialization without keeping them.
-struct ByteCount(usize);
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+fn send_error(error: SendError) -> SessionError {
+    match error {
+        SendError::Closed => SessionError::Closed,
+        SendError::Json(e) => SessionError::Json(e),
     }
 }
 
-/// Queue `msg` for stdin. The frame is measured first and serialized only
-/// once the queue has room for it, both in bytes and in frames: senders
-/// waiting on a stalled CLI hold no copy of their frame. A frame larger
-/// than the whole budget waits for an empty queue.
-async fn enqueue<T: serde::Serialize>(
-    tx: &mpsc::Sender<Outbound>, budget: &Arc<tokio::sync::Semaphore>, msg: &T,
-) -> Result<()> {
-    let mut size = ByteCount(0);
-    serde_json::to_writer(&mut size, msg)?;
-    let share = u32::try_from(size.0.min(STDIN_QUEUE_BYTES)).unwrap_or(u32::MAX);
-    let _budget = budget.clone().acquire_many_owned(share).await.map_err(|_| SessionError::Closed)?;
-    let slot = tx.reserve().await.map_err(|_| SessionError::Closed)?;
-    let mut bytes = Vec::with_capacity(size.0);
-    serde_json::to_writer(&mut bytes, msg)?;
-    slot.send(Outbound { bytes, _budget });
-    Ok(())
+fn stderr_sink(opts: &SessionOptions) -> Option<StderrSink> {
+    opts.on_stderr.clone().map(|sink| sink.0)
 }
 
 /// Removes a control request's `pending` entry when dropped.
@@ -2297,70 +1898,6 @@ struct PendingGuard<'a> {
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
         self.pending.remove(self.request_id);
-    }
-}
-
-impl Drop for SessionInner {
-    /// Dropping the last handle ends the CLI and what it started, as
-    /// `close()` does: SIGTERM now to the CLI's group and its tools'
-    /// groups, then from a cleanup thread SIGKILL to whatever is left after
-    /// the grace periods. The thread needs no Tokio runtime. The CLI's group
-    /// is signalled even when the CLI already died, for the children it left
-    /// (MCP servers). Reading the process table blocks this thread: the CLI
-    /// must not get SIGTERM before its tools are found, and
-    /// a host exiting right after the drop would end a thread doing it.
-    /// Windows: the job (a field) ends what is in it when dropped.
-    fn drop(&mut self) {
-        mark_closing(&self.state);
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid
-            && !self.group_ended.load(Ordering::Acquire)
-        {
-            use nix::sys::signal::{killpg, Signal};
-            let group = nix::unistd::Pid::from_raw(pgid);
-            let running = !matches!(*self.state.borrow(), SessionState::Exited { .. });
-            // Read before signalling: a dead CLI's tools lose their parent
-            // link. One table serves the tools and the orphans.
-            let marker = lock(&self.marker).take();
-            let table = crate::process_tree::snapshot();
-            let host = nix::unistd::getpgrp().as_raw();
-            let mut groups =
-                if running { crate::process_tree::descendant_groups(&table, pgid, host) } else { vec![] };
-            groups.push(pgid);
-            for &g in &groups {
-                let _ = killpg(nix::unistd::Pid::from_raw(g), Signal::SIGTERM);
-            }
-            if let Some(marker) = &marker {
-                marker.signal_orphans_in(&table, Signal::SIGTERM);
-            }
-            let exit = self.exit.clone();
-            let cleanup = move || {
-                if running {
-                    let deadline = std::time::Instant::now() + CLOSE_GRACE;
-                    while exit.borrow().is_none()
-                        && killpg(group, None).is_ok()
-                        && std::time::Instant::now() < deadline
-                    {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-                end_groups(&groups, marker.as_ref());
-            };
-            if let Err(e) = std::thread::Builder::new().name("claude-session-cleanup".into()).spawn(cleanup) {
-                tracing::warn!(error = %e, "could not start the session cleanup thread");
-            }
-        }
-        // Windows: dropping the job (a field) ends what is in it.
-        #[cfg(windows)]
-        if lock(&self.job).is_none()
-            && !self.group_ended.load(Ordering::Acquire)
-            && !matches!(*self.state.borrow(), SessionState::Exited { .. })
-        {
-            let pid = self.pgid;
-            if let Err(e) = std::thread::Builder::new().name("claude-session-cleanup".into()).spawn(move || kill_tree(pid)) {
-                tracing::warn!(error = %e, "could not start the session cleanup thread");
-            }
-        }
     }
 }
 
@@ -2437,117 +1974,6 @@ async fn detached<T: Send + 'static>(work: impl Future<Output = Result<T>> + Sen
     tokio::spawn(work)
         .await
         .unwrap_or_else(|e| Err(SessionError::Io(std::io::Error::other(format!("control task failed: {e}")))))
-}
-
-/// Run blocking `work` off the async threads.
-async fn blocking<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work).await.unwrap_or_default()
-}
-
-/// Process groups of the hooks and tools the CLI `pgid` leads is running.
-/// Blocking: reads the process table.
-#[cfg(unix)]
-fn tool_groups(pgid: Option<i32>) -> Vec<i32> {
-    let Some(root) = pgid else { return vec![] };
-    let host = nix::unistd::getpgrp().as_raw();
-    crate::process_tree::descendant_groups(&crate::process_tree::snapshot(), root, host)
-}
-
-/// SIGTERM every group, then SIGKILL the ones still there after
-/// `GROUP_GRACE`. Blocking. A group id is not reused while any process
-/// is in the group, so signalling a remembered id reaches either that
-/// group or, once it is empty, nobody (barring a pid wrap-around to that
-/// exact id within the grace period).
-#[cfg(unix)]
-fn end_groups(groups: &[i32], marker: Option<&crate::process_tree::SessionMarker>) {
-    use nix::sys::signal::{killpg, Signal};
-    let pid = nix::unistd::Pid::from_raw;
-    for &group in groups {
-        let _ = killpg(pid(group), Signal::SIGTERM);
-    }
-    let still_there = |groups: &[i32]| -> Vec<i32> {
-        groups.iter().copied().filter(|&g| killpg(pid(g), None).is_ok()).collect()
-    };
-    let mut orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
-    let deadline = std::time::Instant::now() + GROUP_GRACE;
-    let mut left = still_there(groups);
-    let mut polls = 0u32;
-    while (orphan || !left.is_empty()) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-        left = still_there(&left);
-        polls += 1;
-        // Finding orphans reads the whole process table: less often than
-        // the (cheap) group checks.
-        if orphan && polls.is_multiple_of(5) {
-            orphan = marker.is_some_and(|m| m.signal_orphans(Signal::SIGTERM));
-        }
-    }
-    for group in left {
-        let _ = killpg(pid(group), Signal::SIGKILL);
-    }
-    if let Some(marker) = marker {
-        marker.signal_orphans(Signal::SIGKILL);
-    }
-}
-
-/// Feed every stderr line to `on_stderr` and keep the last ones in `tail`.
-/// A panicking callback is logged, not fatal: the drain must keep running.
-async fn drain_stderr(
-    stderr: impl AsyncRead + Unpin,
-    on_stderr: Option<OnStderr>,
-    tail: Arc<std::sync::Mutex<VecDeque<String>>>,
-) {
-    let mut lines = LossyLines::new(stderr, Some(STDERR_LINE_BYTES), true);
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(cb) = &on_stderr
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (cb.0)(&line))).is_err()
-        {
-            tracing::warn!("on_stderr callback panicked");
-        }
-        let mut line = line;
-        if line.len() > STDERR_TAIL_LINE_BYTES {
-            let mut end = STDERR_TAIL_LINE_BYTES;
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            line.truncate(end);
-            line.push('…');
-            line.shrink_to_fit();
-        }
-        let mut tail = lock(&tail);
-        if tail.len() == STDERR_TAIL_LINES {
-            tail.pop_front();
-        }
-        tail.push_back(line);
-    }
-}
-
-/// A job holding `process` that ends what is in it when dropped; `None`
-/// if Windows refuses (the CLI then ends with `kill_tree`).
-#[cfg(windows)]
-fn job_for(process: std::os::windows::io::RawHandle) -> Option<std::os::windows::io::OwnedHandle> {
-    let mut limits = win32job::ExtendedLimitInfo::new();
-    limits.limit_kill_on_job_close();
-    let job = win32job::Job::create_with_limit_info(&limits)
-        .inspect_err(|e| tracing::warn!(error = %e, "could not create a job for the CLI"))
-        .ok()?;
-    job.assign_process(process as isize)
-        .inspect_err(|e| tracing::warn!(error = %e, "could not put the CLI in a job"))
-        .ok()?;
-    Some(crate::win_handles::own_job(job))
-}
-
-/// End the CLI and every process it started that is still its descendant
-/// (Windows has no process groups). Blocking.
-#[cfg(not(unix))]
-fn kill_tree(pid: Option<i32>) {
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 /// Every CLI flag `opts` asks for, besides the fixed stream-json ones.
@@ -2668,116 +2094,19 @@ fn with_subtype(mut body: serde_json::Value, subtype: &str) -> serde_json::Value
     body
 }
 
-/// Lines of a byte stream. Unlike `Lines`, a line that is not UTF-8 is
-/// decoded lossily instead of ending the stream: a tool the CLI started can
-/// write any bytes to an inherited stderr.
-struct LossyLines<R> {
-    inner: BufReader<R>,
-    /// The line read so far; kept across a cancelled `next_line`.
-    line: Vec<u8>,
-    /// Longest line kept, in bytes.
-    limit: Option<usize>,
-    /// What a longer line does: `true` keeps its start and discards the
-    /// rest, `false` fails the read.
-    truncate: bool,
-    /// The rest of an over-long line is being discarded.
-    skipping: bool,
-}
-
-impl<R: AsyncRead + Unpin> LossyLines<R> {
-    fn new(inner: R, limit: Option<usize>, truncate: bool) -> Self {
-        Self { inner: BufReader::new(inner), line: vec![], limit, truncate, skipping: false }
-    }
-
-    /// The next line without its `\n` / `\r\n`; `None` at EOF. Cancel safe:
-    /// bytes of a partly read line stay in `self.line`.
-    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        use tokio::io::AsyncReadExt;
-        let mut eof = false;
-        while !self.skipping {
-            // One byte past the limit tells a line of exactly `limit` bytes
-            // plus its newline from a longer one.
-            let room = self.limit.map_or(u64::MAX, |limit| (limit + 1).saturating_sub(self.line.len()) as u64);
-            let n = (&mut self.inner).take(room).read_until(b'\n', &mut self.line).await?;
-            if self.line.last() == Some(&b'\n') {
-                break;
-            }
-            if n == 0 && room > 0 {
-                eof = true;
-                break;
-            }
-            if self.limit.is_some_and(|limit| self.line.len() > limit) {
-                if !self.truncate {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line exceeds the size limit"));
-                }
-                self.line.pop();
-                self.skipping = true;
-            }
-        }
-        while self.skipping {
-            let buffered = self.inner.fill_buf().await?;
-            if buffered.is_empty() {
-                eof = true;
-                break;
-            }
-            let (used, found) = match buffered.iter().position(|&b| b == b'\n') {
-                Some(at) => (at + 1, true),
-                None => (buffered.len(), false),
-            };
-            self.inner.consume(used);
-            if found {
-                break;
-            }
-        }
-        if eof && self.line.is_empty() && !self.skipping {
-            return Ok(None);
-        }
-        self.skipping = false;
-        let mut line = std::mem::take(&mut self.line);
-        if line.last() == Some(&b'\n') {
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-        }
-        Ok(Some(String::from_utf8(line).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
-    }
-
-    /// Whether no read bytes are waiting in the buffer.
-    fn buffered_is_empty(&self) -> bool {
-        self.inner.buffer().is_empty()
-    }
-
-    /// The bytes read from the stream and not yet returned as a line: the
-    /// start of a partly read line, then what is buffered after it.
-    fn into_unread(self) -> Vec<u8> {
-        let mut bytes = self.line;
-        bytes.extend_from_slice(self.inner.buffer());
-        bytes
-    }
-}
-
 /// State the reader task shares with the Session.
 struct Reader {
     record: Option<tokio::fs::File>,
-    /// The CLI's recorded exit, after which stdout is read only while data
-    /// keeps coming.
-    exit: watch::Receiver<Option<ExitInfo>>,
     fanout: Arc<std::sync::Mutex<Fanout>>,
     session_id: Arc<RwLock<Option<String>>>,
     pending: Arc<Pending>,
     prompts: Arc<PromptsInFlight>,
     responder: Arc<Responder>,
     done: watch::Sender<bool>,
-    max_frame: Option<usize>,
-    /// Set by [`Session::detach`]: stop between lines and hand back what is unread.
-    detach: watch::Receiver<bool>,
-    unread: Option<oneshot::Sender<Vec<u8>>>,
 }
 
-async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
-    let Reader { record, mut exit, fanout, session_id, pending, prompts, responder, done, max_frame, mut detach, mut unread } =
-        reader;
+async fn read_loop(mut lines: LineReader, reader: Reader) {
+    let Reader { record, fanout, session_id, pending, prompts, responder, done } = reader;
     // Runs on EOF and on a panic alike, so streams and waiters never hang.
     let cleanup = ReaderCleanup {
         fanout: fanout.clone(),
@@ -2787,36 +2116,10 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
         done,
     };
     let mut record = record.map(BufWriter::new);
-    let mut lines = LossyLines::new(stdout, max_frame, false);
-    let mut exited = false;
     loop {
-        // `next_line` is cancel safe: a partly read line stays buffered.
-        let next = if exited {
-            match tokio::time::timeout(STDOUT_LINGER, lines.next_line()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    tracing::debug!("CLI exited but stdout is held open; stopping the reader");
-                    break;
-                }
-            }
-        } else {
-            tokio::select! {
-                next = lines.next_line() => next,
-                _ = exit.wait_for(Option::is_some) => {
-                    exited = true;
-                    continue;
-                }
-                _ = detach.wait_for(|d| *d) => {
-                    if let Some(tx) = unread.take() {
-                        let _ = tx.send(lines.into_unread());
-                    }
-                    break;
-                }
-            }
-        };
-        let line = match next {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
+        let line = match lines.next().await {
+            Ok(Next::Line(line)) => line,
+            Ok(Next::Eof | Next::Detached) => break,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     tracing::warn!(error = %e, "stopping the stdout reader");
@@ -2846,7 +2149,7 @@ async fn read_loop(stdout: Box<dyn AsyncRead + Unpin + Send>, reader: Reader) {
         if let Some(file) = record.as_mut() {
             // Flush once a burst is drained, not per line: a slow disk must
             // not hold up stdout, and the file stays current while idle.
-            let flush = lines.buffered_is_empty();
+            let flush = lines.is_drained();
             if file.write_all(line.as_bytes()).await.is_err()
                 || file.write_all(b"\n").await.is_err()
                 || (flush && file.flush().await.is_err())
@@ -3150,40 +2453,10 @@ impl Responder {
     }
 
     async fn write(&self, response: &ControlResponse) {
-        let Some(tx) = self.stdin_tx.upgrade() else {
-            tracing::debug!("session closed; dropping control response");
-            return;
-        };
-        match enqueue(&tx, &self.stdin_budget, response).await {
-            Ok(()) | Err(SessionError::Closed) => {}
-            Err(e) => tracing::warn!(error = %e, "failed to serialize control response"),
+        match self.stdin.send(response).await {
+            None => tracing::debug!("session closed; dropping control response"),
+            Some(Ok(()) | Err(SendError::Closed)) => {}
+            Some(Err(e)) => tracing::warn!(error = %e, "failed to serialize control response"),
         }
-    }
-}
-
-#[cfg(test)]
-mod line_tests {
-    use super::LossyLines;
-
-    #[tokio::test]
-    async fn long_lines_are_cut_or_refused() -> std::io::Result<()> {
-        let input = b"ok\n0123456789abcdef\nexact678\nlast";
-        let mut cut = LossyLines::new(&input[..], Some(8), true);
-        let mut lines = vec![];
-        while let Some(line) = cut.next_line().await? {
-            lines.push(line);
-        }
-        assert_eq!(lines, ["ok", "01234567", "exact678", "last"]);
-
-        let mut strict = LossyLines::new(&input[..], Some(8), false);
-        assert_eq!(strict.next_line().await?.as_deref(), Some("ok"));
-        let refused = strict.next_line().await.err().map(|e| e.kind());
-        assert_eq!(refused, Some(std::io::ErrorKind::InvalidData));
-
-        let mut unlimited = LossyLines::new(&b"a\r\n\nb"[..], None, false);
-        for expected in [Some("a"), Some(""), Some("b"), None] {
-            assert_eq!(unlimited.next_line().await?.as_deref(), expected);
-        }
-        Ok(())
     }
 }

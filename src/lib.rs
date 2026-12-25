@@ -106,7 +106,6 @@
 //! }
 //! ```
 
-// `unsafe` only in `win_handles`, which allows it for the Windows calls std lacks.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -125,8 +124,6 @@ pub mod multi_account;
 pub mod middleware;
 pub mod peer;
 pub mod pool;
-#[cfg(unix)]
-mod process_tree;
 pub mod protocol;
 #[cfg(feature = "proxy")]
 pub mod proxy;
@@ -136,10 +133,6 @@ pub mod resources;
 pub mod runtime;
 pub mod session;
 pub mod transcript;
-#[cfg(windows)]
-mod win_handles;
-#[cfg(windows)]
-mod win_pipe;
 #[cfg(feature = "simulator")]
 pub mod simulator;
 
