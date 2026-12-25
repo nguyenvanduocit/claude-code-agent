@@ -187,7 +187,7 @@ jobs:
               if new != b"100644" or status not in (b"A", b"M"):
                   raise SystemExit("Unexpected candidate entry type")
               if path not in (b"README.md", b"Cargo.toml", b"Cargo.lock", b"claude-code-agent-macros/Cargo.toml") and not re.fullmatch(
-                      rb"(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", path):
+                      rb"(?:crates/agent-process/)?(src|tests)/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs", path):
                   raise SystemExit("Unexpected candidate path")
           PYTHON
           git config user.name 'Codex SDK maintenance'
