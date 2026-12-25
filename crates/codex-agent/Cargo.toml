@@ -32,3 +32,8 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Runs its own executable as a fake app-server, so it needs its own `main`.
+[[test]]
+name = "scenarios"
+harness = false
