@@ -1,0 +1,3 @@
+app-server.schema.json is exported by `codex app-server generate-json-schema --experimental`,
+and responses.json is derived from codex-rs/app-server-protocol/src/protocol/common.rs.
+Both come from openai/codex (https://github.com/openai/codex), licensed under Apache-2.0.

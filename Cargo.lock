@@ -291,6 +291,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-agent"
+version = "0.1.0"
+dependencies = [
+ "agent-process",
+ "anyhow",
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "codex-schema-gen"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

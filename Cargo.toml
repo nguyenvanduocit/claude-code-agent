@@ -15,7 +15,7 @@ include = ["src/**", "examples/**", "tests/**", "README.md", "PROTOCOL.md", "LIC
 all-features = true
 
 [workspace]
-members = ["claude-code-agent-macros", "crates/agent-process"]
+members = ["claude-code-agent-macros", "crates/agent-process", "crates/codex-agent", "crates/codex-schema-gen"]
 
 [features]
 default = []
