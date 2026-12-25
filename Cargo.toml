@@ -15,7 +15,7 @@ include = ["src/**", "examples/**", "tests/**", "README.md", "PROTOCOL.md", "LIC
 all-features = true
 
 [workspace]
-members = ["claude-code-agent-macros"]
+members = ["claude-code-agent-macros", "crates/agent-process"]
 
 [features]
 default = []
@@ -45,6 +45,7 @@ dashmap      = "6"
 # Exact: generated code calls this crate's `__private` items of the same release.
 claude-code-agent-macros      = { version = "=0.17.1", path = "claude-code-agent-macros", optional = true }
 
+agent-process = { version = "0.1.0", path = "crates/agent-process" }
 tokio-stream = "0.1.19"
 async-stream = "0.3.6"
 uuid = { version = "1", features = ["v4"] }

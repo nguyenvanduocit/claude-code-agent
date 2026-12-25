@@ -1,0 +1,24 @@
+[package]
+name = "agent-process"
+version = "0.1.0"
+rust-version = "1.88"
+edition = "2024"
+description = "Process ownership for SDKs that drive a CLI over JSON lines: spawn, process tree, pipes, close and hand-over"
+license = "MIT"
+repository = "https://github.com/nguyenvanduocit/claude-code-agent"
+
+[dependencies]
+tokio      = { version = "1", features = ["rt", "process", "io-util", "sync", "time", "fs", "macros", "net"] }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror  = "2"
+tracing    = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", features = ["signal", "user", "process"] }
+uuid       = { version = "1", features = ["v4"] }
+sysinfo    = { version = "0.37.2", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading"] }

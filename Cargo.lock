@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "agent-process"
+version = "0.1.0"
+dependencies = [
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "win32job",
+ "windows-sys",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -242,6 +258,7 @@ dependencies = [
 name = "claude-code-agent"
 version = "0.17.2"
 dependencies = [
+ "agent-process",
  "anyhow",
  "async-stream",
  "axum",
