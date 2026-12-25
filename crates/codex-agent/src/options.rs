@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::handler::{DeclineAll, Handler};
 use crate::protocol::ClientInfo;
 
 /// How to start the app-server.
@@ -23,6 +25,8 @@ pub struct ServerOptions {
     pub client_info: ClientInfo,
     /// Whether to use methods and fields Codex marks experimental.
     pub experimental_api: bool,
+    /// Answers the server's requests.
+    pub handler: Arc<dyn Handler>,
     /// Gets every stderr line.
     pub on_stderr: Option<agent_process::StderrSink>,
     /// A JSONL file that gets every frame, prompts and command output included.
@@ -42,6 +46,7 @@ impl Default for ServerOptions {
             cwd: None,
             client_info: ClientInfo::new("codex-agent".into(), env!("CARGO_PKG_VERSION").into()),
             experimental_api: true,
+            handler: Arc::new(DeclineAll),
             on_stderr: None,
             record: None,
             close_grace: Duration::from_secs(15),

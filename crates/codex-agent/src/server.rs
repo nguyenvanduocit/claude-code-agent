@@ -5,16 +5,19 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use agent_process::{ExitInfo, LineReader, LineWriter, Next, SpawnConfig, Supervisor, spawn_scoped};
+use agent_process::{ExitInfo, LineReader, LineWriter, Next, SpawnConfig, Supervisor, WeakLineWriter, spawn_scoped};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 
 use crate::error::{Error, RpcError};
+use crate::handler::{self, Handler};
 use crate::options::ServerOptions;
 use crate::protocol::methods::{Initialize, Method};
 use crate::protocol::{InitializeCapabilities, InitializeParams, InitializeResponse, ServerNotification};
 use crate::record::Recorder;
 use crate::rpc::{self, Incoming};
+use crate::turn::{Routed, turn_of};
 use crate::wire::{Nullable, RequestId};
 use crate::{policy, record};
 
@@ -40,6 +43,10 @@ type Reply = Result<Value, RpcError>;
 struct Routes {
     pending: HashMap<i64, oneshot::Sender<Reply>>,
     events: Vec<mpsc::UnboundedSender<ServerNotification>>,
+    /// Turns following a thread, by thread id.
+    threads: Vec<(String, mpsc::UnboundedSender<Routed>)>,
+    /// Server requests being answered.
+    answering: HashMap<RequestId, AbortHandle>,
 }
 
 /// What the reader task holds. It has no hold on the process, so dropping every
@@ -47,6 +54,9 @@ struct Routes {
 struct Shared {
     routes: Mutex<Option<Routes>>,
     record: Option<Recorder>,
+    handler: Arc<dyn Handler>,
+    /// Replies to server requests; does not keep stdin open.
+    replies: WeakLineWriter,
 }
 
 impl Shared {
@@ -54,7 +64,7 @@ impl Shared {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take(&self, line: &str) {
+    fn take(self: &Arc<Self>, line: &str) {
         let value = serde_json::from_str::<Value>(line);
         if let Some(record) = &self.record {
             match &value {
@@ -69,15 +79,59 @@ impl Shared {
                     let _ = waiting.send(result);
                 }
             }
-            Some(Incoming::Notification { method, params }) => {
-                let notification = ServerNotification::decode(&method, params);
-                if let Some(routes) = self.routes().as_mut() {
-                    routes.events.retain(|tx| tx.send(notification.clone()).is_ok());
-                }
-            }
-            Some(Incoming::Request { method, .. }) => tracing::warn!(method, "server request ignored"),
+            Some(Incoming::Notification { method, params }) => self.notify(&method, params),
+            Some(Incoming::Request { id, method, params }) => self.asked(id, method, params),
             Some(Incoming::Response { .. }) | None => tracing::warn!("skipped a line that is no message of ours"),
         }
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        let thread = params["threadId"].as_str().map(str::to_owned);
+        let turn = turn_of(&params);
+        let withdrawn = (method == "serverRequest/resolved")
+            .then(|| serde_json::from_value::<RequestId>(params["requestId"].clone()).ok())
+            .flatten();
+        let notification = ServerNotification::decode(method, params);
+        let mut routes = self.routes();
+        let Some(routes) = routes.as_mut() else { return };
+        if let Some(task) = withdrawn.and_then(|id| routes.answering.remove(&id)) {
+            task.abort();
+        }
+        routes.threads.retain(|(id, tx)| {
+            if thread.as_deref() != Some(id.as_str()) {
+                return !tx.is_closed();
+            }
+            tx.send((turn.clone(), notification.clone())).is_ok()
+        });
+        routes.events.retain(|tx| tx.send(notification.clone()).is_ok());
+    }
+
+    /// Answer a server request in a task of its own.
+    fn asked(self: &Arc<Self>, id: RequestId, method: String, params: Value) {
+        let mut routes = self.routes();
+        let Some(routes) = routes.as_mut() else { return };
+        let shared = self.clone();
+        let key = id.clone();
+        // Spawned under the lock, so the task cannot finish before it is listed.
+        let task = tokio::spawn(async move {
+            let reply = handler::answer(shared.handler.clone(), id.clone(), method, params).await;
+            if let Some(reply) = reply {
+                let frame = match reply {
+                    Ok(result) => json!({ "id": id, "result": result }),
+                    Err(error) => json!({ "id": id, "error": error }),
+                };
+                if let Some(record) = &shared.record {
+                    record.record("out", &frame);
+                }
+                if let Some(Err(error)) = shared.replies.send(&frame).await {
+                    tracing::warn!(%error, "a reply to the server was not sent");
+                }
+            }
+            if let Some(routes) = shared.routes().as_mut() {
+                routes.answering.remove(&id);
+            }
+        });
+        routes.answering.insert(key, task.abort_handle());
     }
 }
 
@@ -94,7 +148,10 @@ async fn read(shared: Arc<Shared>, mut reader: LineReader, done: watch::Sender<b
         }
     }
     // Dropping the senders fails every pending request and ends every stream.
-    shared.routes().take();
+    let routes = shared.routes().take();
+    for task in routes.into_iter().flat_map(|r| r.answering.into_values()) {
+        task.abort();
+    }
     done.send_replace(true);
 }
 
@@ -243,8 +300,18 @@ impl Server {
         let (supervisor, writer, reader) = process.start(None, options.close_grace);
 
         let (events_tx, events) = mpsc::unbounded_channel();
-        let routes = Routes { pending: HashMap::new(), events: vec![events_tx] };
-        let shared = Arc::new(Shared { routes: Mutex::new(Some(routes)), record });
+        let routes = Routes {
+            pending: HashMap::new(),
+            events: vec![events_tx],
+            threads: Vec::new(),
+            answering: HashMap::new(),
+        };
+        let shared = Arc::new(Shared {
+            routes: Mutex::new(Some(routes)),
+            record,
+            handler: options.handler.clone(),
+            replies: writer.downgrade(),
+        });
         let (done, read_done) = watch::channel(false);
         tokio::spawn(read(shared.clone(), reader, done));
         let inner =
@@ -314,6 +381,23 @@ impl Server {
             Timeout::Never => None,
         };
         self.inner.request(method, params, timeout).await
+    }
+
+    /// The notifications of one thread from now on, each with its turn id.
+    pub(crate) fn subscribe_thread(
+        &self,
+        thread_id: &str,
+    ) -> mpsc::UnboundedReceiver<Routed> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Some(routes) = self.inner.shared.routes().as_mut() {
+            routes.threads.push((thread_id.to_owned(), tx));
+        }
+        rx
+    }
+
+    /// How the process ended, when that is known.
+    pub(crate) async fn exit(&self) -> Option<ExitInfo> {
+        self.inner.supervisor.wait_exit(EXIT_WAIT).await
     }
 
     /// Follow the server's notifications from now on.

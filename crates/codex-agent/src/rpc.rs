@@ -7,7 +7,6 @@ use crate::wire::RequestId;
 
 pub(crate) enum Incoming {
     Response { id: RequestId, result: Result<Value, RpcError> },
-    #[expect(dead_code, reason = "read once server requests are answered")]
     Request { id: RequestId, method: String, params: Value },
     Notification { method: String, params: Value },
 }

@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use serde_json::{Value, json};
+
 use crate::error::RpcError;
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,4 +49,53 @@ pub(crate) fn parse_version(user_agent: &str) -> Option<&str> {
 pub(crate) fn release(version: &str) -> Option<(&str, &str)> {
     let mut parts = version.trim().split('.');
     Some((parts.next()?, parts.next()?))
+}
+
+/// The refusal of a request, in the shape its method takes. `Err` is the error
+/// reply, for methods with no way to say no.
+pub(crate) fn refusal(method: &str) -> Result<Value, RpcError> {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            Ok(json!({ "decision": "decline" }))
+        }
+        "item/permissions/requestApproval" => Ok(json!({ "permissions": {}, "scope": "turn" })),
+        "item/tool/requestUserInput" => Ok(json!({ "answers": {} })),
+        "mcpServer/elicitation/request" => Ok(json!({ "action": "decline", "content": null, "_meta": null })),
+        _ => Err(RpcError { code: -32601, message: "declined by the client".into(), data: None }),
+    }
+}
+
+/// A requested thread setting the server reports differently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingMismatch {
+    /// The wire name of the setting.
+    pub field: &'static str,
+    /// What was sent.
+    pub requested: Value,
+    /// What the server reported.
+    pub effective: Value,
+}
+
+/// Compare `thread/start` params with its response.
+pub(crate) fn mismatches(requested: &Value, effective: &Value) -> Vec<SettingMismatch> {
+    ["model", "approvalPolicy", "approvalsReviewer", "cwd", "sandbox"]
+        .into_iter()
+        .filter_map(|field| {
+            let wanted = requested.get(field).filter(|v| !v.is_null())?;
+            let got = &effective[field];
+            // The request names a sandbox mode, the response a policy.
+            let same = if field == "sandbox" {
+                let kind = match wanted.as_str() {
+                    Some("read-only") => Some("readOnly"),
+                    Some("workspace-write") => Some("workspaceWrite"),
+                    Some("danger-full-access") => Some("dangerFullAccess"),
+                    _ => None,
+                };
+                got["type"].as_str() == kind
+            } else {
+                got == wanted
+            };
+            (!same).then(|| SettingMismatch { field, requested: wanted.clone(), effective: got.clone() })
+        })
+        .collect()
 }
