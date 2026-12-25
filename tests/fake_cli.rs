@@ -77,6 +77,7 @@ fn main() {
             rt.block_on(extensions::checks());
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
+            rt.block_on(detach_then_adopt_keeps_the_cli());
             #[cfg(feature = "multi-account")]
             rt.block_on(account_switching());
             #[cfg(feature = "runtime")]
@@ -306,6 +307,29 @@ async fn assistant_frames_preserve_supersession() {
 
 fn pid_file(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("claude-code-agent-{name}-{}.pid", std::process::id()))
+}
+
+/// A detached CLI is adopted again: same process, and `close()` still ends it.
+async fn detach_then_adopt_keeps_the_cli() {
+    let session = Session::spawn(opts("idle_cli", &[]), Initialize::default()).await.expect("spawn idle cli");
+    let pid = session.pid().expect("cli pid");
+    let (detached, pipes) = session.detach().await.expect("detach");
+    assert!(matches!(session.interrupt().await, Err(SessionError::Closed)));
+    drop(session);
+    let json = serde_json::to_value(&detached).expect("serialize");
+    let mut keys: Vec<&str> = json.as_object().expect("object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [
+        "cli_version", "code_mode_active", "dynamic_grants", "initialize_response", "model",
+        "next_request_id", "pid", "prompts", "retire", "session_id", "stdout",
+    ]);
+    let detached = serde_json::from_value(json).expect("deserialize");
+    let adopted = Session::adopt(detached, pipes, opts("idle_cli", &[])).await.expect("adopt");
+    assert_eq!(adopted.pid(), Some(pid));
+    assert!(alive(pid));
+    adopted.interrupt().await.expect("the adopted CLI answers");
+    adopted.close().await;
+    wait_for(|| (!alive(pid)).then_some(()));
 }
 
 async fn close_ends_process_tree(role: &str) {
