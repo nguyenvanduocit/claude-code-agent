@@ -29,7 +29,12 @@ pub(crate) fn classify(value: Value) -> Option<Incoming> {
     }
     let id = id?;
     if let Some(error) = map.remove("error") {
-        let error = serde_json::from_value(error).ok()?;
+        // An error of another shape still answers its request.
+        let error = serde_json::from_value(error.clone()).unwrap_or_else(|_| RpcError {
+            code: -32603,
+            message: "the error reply did not decode".into(),
+            data: Some(error),
+        });
         return Some(Incoming::Response { id, result: Err(error) });
     }
     Some(Incoming::Response { id, result: Ok(map.remove("result")?) })

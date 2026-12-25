@@ -7411,13 +7411,13 @@ impl<'de> Deserialize<'de> for ContentItem {
                     return Ok(Self::InputText(v));
                 }
             }
-            Some("input_image") => {
+            Some("input_image") if crate::wire::has_any(&body, &[&["image_url"], &["file_id"]]) => {
                 if let Some(v) = crate::wire::decoded::<ContentItemInputImage>("ContentItem", body)
                 {
                     return Ok(Self::InputImage(v));
                 }
             }
-            Some("input_audio") => {
+            Some("input_audio") if crate::wire::has_any(&body, &[&["audio_url"], &["file_id"]]) => {
                 if let Some(v) = crate::wire::decoded::<ContentItemInputAudio>("ContentItem", body)
                 {
                     return Ok(Self::InputAudio(v));
@@ -10963,7 +10963,7 @@ impl<'de> Deserialize<'de> for FunctionCallOutputContentItem {
                     return Ok(Self::InputText(v));
                 }
             }
-            Some("input_image") => {
+            Some("input_image") if crate::wire::has_any(&body, &[&["image_url"], &["file_id"]]) => {
                 if let Some(v) = crate::wire::decoded::<FunctionCallOutputContentItemInputImage>(
                     "FunctionCallOutputContentItem",
                     body,
@@ -10971,7 +10971,7 @@ impl<'de> Deserialize<'de> for FunctionCallOutputContentItem {
                     return Ok(Self::InputImage(v));
                 }
             }
-            Some("input_audio") => {
+            Some("input_audio") if crate::wire::has_any(&body, &[&["audio_url"], &["file_id"]]) => {
                 if let Some(v) = crate::wire::decoded::<FunctionCallOutputContentItemInputAudio>(
                     "FunctionCallOutputContentItem",
                     body,
@@ -15741,7 +15741,20 @@ impl<'de> Deserialize<'de> for McpElicitationEnumSchema {
         {
             return Ok(Self::McpElicitationMultiSelectEnumSchema(v));
         }
-        if let Ok(v) = serde_json::from_value::<McpElicitationLegacyTitledEnumSchema>(raw.clone()) {
+        if let Ok(v) = serde_json::from_value::<McpElicitationLegacyTitledEnumSchema>(raw.clone())
+            && crate::wire::only_keys(
+                &raw,
+                &[
+                    "default",
+                    "description",
+                    "enum",
+                    "enumNames",
+                    "title",
+                    "type",
+                ],
+            )
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
+        {
             return Ok(Self::McpElicitationLegacyTitledEnumSchema(v));
         }
         crate::wire::unrecognized("McpElicitationEnumSchema");
@@ -15829,11 +15842,37 @@ impl<'de> Deserialize<'de> for McpElicitationMultiSelectEnumSchema {
         let raw = serde_json::Value::deserialize(d)?;
         if let Ok(v) =
             serde_json::from_value::<McpElicitationUntitledMultiSelectEnumSchema>(raw.clone())
+            && crate::wire::only_keys(
+                &raw,
+                &[
+                    "default",
+                    "description",
+                    "items",
+                    "maxItems",
+                    "minItems",
+                    "title",
+                    "type",
+                ],
+            )
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
         {
             return Ok(Self::McpElicitationUntitledMultiSelectEnumSchema(v));
         }
         if let Ok(v) =
             serde_json::from_value::<McpElicitationTitledMultiSelectEnumSchema>(raw.clone())
+            && crate::wire::only_keys(
+                &raw,
+                &[
+                    "default",
+                    "description",
+                    "items",
+                    "maxItems",
+                    "minItems",
+                    "title",
+                    "type",
+                ],
+            )
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
         {
             return Ok(Self::McpElicitationTitledMultiSelectEnumSchema(v));
         }
@@ -16012,13 +16051,43 @@ impl<'de> Deserialize<'de> for McpElicitationPrimitiveSchema {
         {
             return Ok(Self::McpElicitationEnumSchema(v));
         }
-        if let Ok(v) = serde_json::from_value::<McpElicitationStringSchema>(raw.clone()) {
+        if let Ok(v) = serde_json::from_value::<McpElicitationStringSchema>(raw.clone())
+            && crate::wire::only_keys(
+                &raw,
+                &[
+                    "default",
+                    "description",
+                    "format",
+                    "maxLength",
+                    "minLength",
+                    "title",
+                    "type",
+                ],
+            )
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
+        {
             return Ok(Self::McpElicitationStringSchema(v));
         }
-        if let Ok(v) = serde_json::from_value::<McpElicitationNumberSchema>(raw.clone()) {
+        if let Ok(v) = serde_json::from_value::<McpElicitationNumberSchema>(raw.clone())
+            && crate::wire::only_keys(
+                &raw,
+                &[
+                    "default",
+                    "description",
+                    "maximum",
+                    "minimum",
+                    "title",
+                    "type",
+                ],
+            )
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
+        {
             return Ok(Self::McpElicitationNumberSchema(v));
         }
-        if let Ok(v) = serde_json::from_value::<McpElicitationBooleanSchema>(raw.clone()) {
+        if let Ok(v) = serde_json::from_value::<McpElicitationBooleanSchema>(raw.clone())
+            && crate::wire::only_keys(&raw, &["default", "description", "title", "type"])
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
+        {
             return Ok(Self::McpElicitationBooleanSchema(v));
         }
         crate::wire::unrecognized("McpElicitationPrimitiveSchema");
@@ -16096,11 +16165,15 @@ impl<'de> Deserialize<'de> for McpElicitationSingleSelectEnumSchema {
         let raw = serde_json::Value::deserialize(d)?;
         if let Ok(v) =
             serde_json::from_value::<McpElicitationUntitledSingleSelectEnumSchema>(raw.clone())
+            && crate::wire::only_keys(&raw, &["default", "description", "enum", "title", "type"])
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
         {
             return Ok(Self::McpElicitationUntitledSingleSelectEnumSchema(v));
         }
         if let Ok(v) =
             serde_json::from_value::<McpElicitationTitledSingleSelectEnumSchema>(raw.clone())
+            && crate::wire::only_keys(&raw, &["default", "description", "oneOf", "title", "type"])
+            && crate::wire::OpenUnion::unknown(&v.r#type).is_none()
         {
             return Ok(Self::McpElicitationTitledSingleSelectEnumSchema(v));
         }
@@ -31129,7 +31202,7 @@ impl<'de> Deserialize<'de> for ThreadItem {
                     return Ok(Self::Sleep(v));
                 }
             }
-            Some("imageGeneration") => {
+            Some("imageGeneration") if crate::wire::has_any(&body, &[&["fileId"], &["result"]]) => {
                 if let Some(v) =
                     crate::wire::decoded::<ThreadItemImageGeneration>("ThreadItem", body)
                 {
@@ -41415,7 +41488,7 @@ impl<'de> Deserialize<'de> for UserInput {
                     return Ok(Self::Text(v));
                 }
             }
-            Some("image") => {
+            Some("image") if crate::wire::has_any(&body, &[&["url"], &["fileId"]]) => {
                 if let Some(v) = crate::wire::decoded::<UserInputImage>("UserInput", body) {
                     return Ok(Self::Image(v));
                 }
@@ -41425,7 +41498,7 @@ impl<'de> Deserialize<'de> for UserInput {
                     return Ok(Self::LocalImage(v));
                 }
             }
-            Some("audio") => {
+            Some("audio") if crate::wire::has_any(&body, &[&["url"], &["fileId"]]) => {
                 if let Some(v) = crate::wire::decoded::<UserInputAudio>("UserInput", body) {
                     return Ok(Self::Audio(v));
                 }

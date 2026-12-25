@@ -124,6 +124,16 @@ pub(crate) fn tagged<T: Serialize>(body: &T, tag: &str, value: &str) -> Result<V
     Ok(body)
 }
 
+/// Whether `body` has every key of one of the sets.
+pub(crate) fn has_any(body: &Value, sets: &[&[&str]]) -> bool {
+    sets.iter().any(|keys| keys.iter().all(|key| body.get(key).is_some()))
+}
+
+/// Whether `body` is an object with no key outside `keys`.
+pub(crate) fn only_keys(body: &Value, keys: &[&str]) -> bool {
+    body.as_object().is_some_and(|map| map.keys().all(|key| keys.contains(&key.as_str())))
+}
+
 /// Note a value of an unknown shape, without logging it.
 pub(crate) fn unrecognized(name: &'static str) {
     tracing::warn!(name, "unknown shape");

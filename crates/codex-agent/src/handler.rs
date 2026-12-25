@@ -32,6 +32,9 @@ pub type HandlerFuture<'a, T> = Pin<Box<dyn Future<Output = Verdict<T>> + Send +
 /// Answers the server's requests. Every method declines unless it is overridden,
 /// and a request whose params do not decode, or whose handler panics, is declined.
 ///
+/// Params keep only the fields this crate knows: a newer server may ask for more
+/// than a handler can see.
+///
 /// Each request runs in a task of its own, dropped when the server withdraws the
 /// request or is gone. A handler that holds a clone of its [`Server`](crate::Server)
 /// keeps the process alive until [`Server::close`](crate::Server::close).

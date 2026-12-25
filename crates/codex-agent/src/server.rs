@@ -212,17 +212,21 @@ impl Inner {
         }
     }
 
+    /// `timeout` covers every attempt and the waits between them.
     async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, Error> {
+        let attempts = self.attempts(method, params);
+        match timeout {
+            Some(after) => tokio::time::timeout(after, attempts)
+                .await
+                .map_err(|_| Error::Timeout { method: method.to_owned(), after })?,
+            None => attempts.await,
+        }
+    }
+
+    async fn attempts(&self, method: &str, params: Value) -> Result<Value, Error> {
         let mut attempt = 1;
         loop {
-            let exchange = self.exchange(method, params.clone());
-            let reply = match timeout {
-                Some(after) => tokio::time::timeout(after, exchange)
-                    .await
-                    .map_err(|_| Error::Timeout { method: method.to_owned(), after })??,
-                None => exchange.await?,
-            };
-            let error = match reply {
+            let error = match self.exchange(method, params.clone()).await? {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
             };
@@ -380,7 +384,15 @@ impl Server {
             Timeout::After(after) => Some(after),
             Timeout::Never => None,
         };
-        self.inner.request(method, params, timeout).await
+        let unsubscribed = (method == "thread/unsubscribe").then(|| params["threadId"].as_str().map(str::to_owned));
+        let result = self.inner.request(method, params, timeout).await?;
+        // The server sends nothing more about the thread: end what follows it.
+        if let Some(Some(thread)) = unsubscribed
+            && let Some(routes) = self.inner.shared.routes().as_mut()
+        {
+            routes.threads.retain(|(id, _)| *id != thread);
+        }
+        Ok(result)
     }
 
     /// The notifications of one thread from now on, each with its turn id.
@@ -393,6 +405,11 @@ impl Server {
             routes.threads.push((thread_id.to_owned(), tx));
         }
         rx
+    }
+
+    /// Whether the server's output is still being read.
+    pub(crate) fn is_open(&self) -> bool {
+        self.inner.shared.routes().is_some()
     }
 
     /// How the process ended, when that is known.

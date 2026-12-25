@@ -14,7 +14,7 @@ const ATTEMPTS: u32 = 5;
 /// The default wait for a method's reply; `None` waits as long as it takes.
 pub(crate) fn default_timeout(method: &str) -> Option<Duration> {
     match method {
-        "command/exec" | "turn/interrupt" | "thread/sample" | "mcpServer/tool/call" | "userVerification/enroll"
+        "command/exec" | "turn/interrupt" | "thread/sample" | "thread/guardianReview" | "mcpServer/tool/call" | "userVerification/enroll"
         | "userVerification/verify" => None,
         "thread/start" | "thread/resume" | "thread/fork" | "plugin/install" | "marketplace/add"
         | "marketplace/upgrade" => Some(Duration::from_secs(120)),
@@ -76,12 +76,32 @@ pub struct SettingMismatch {
     pub effective: Value,
 }
 
+/// A requested setting as Codex reports it back, or `None` when it cannot be told.
+fn echoed(field: &str, wanted: &Value) -> Option<Value> {
+    let mut wanted = wanted.clone();
+    match field {
+        // A relative path comes back resolved against the server's directory.
+        "cwd" if !wanted.as_str().is_some_and(|p| std::path::Path::new(p).is_absolute()) => return None,
+        "approvalsReviewer" if wanted == "guardian_subagent" => wanted = json!("auto_review"),
+        "approvalPolicy" => {
+            if let Some(granular) = wanted.get_mut("granular").and_then(Value::as_object_mut) {
+                for key in ["skill_approval", "request_permissions"] {
+                    granular.entry(key).or_insert(json!(false));
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(wanted)
+}
+
 /// Compare `thread/start` params with its response.
 pub(crate) fn mismatches(requested: &Value, effective: &Value) -> Vec<SettingMismatch> {
     ["model", "approvalPolicy", "approvalsReviewer", "cwd", "sandbox"]
         .into_iter()
         .filter_map(|field| {
             let wanted = requested.get(field).filter(|v| !v.is_null())?;
+            let wanted = &echoed(field, wanted)?;
             let got = &effective[field];
             // The request names a sandbox mode, the response a policy.
             let same = if field == "sandbox" {

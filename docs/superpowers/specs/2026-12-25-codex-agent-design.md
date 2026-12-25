@@ -82,7 +82,8 @@ session on the new revision.
 
 **Objects.** `Server` is one app-server process (one `CODEX_HOME`, one account) holding many
 `Thread`s. The caller chooses how many servers to run (R §2). A `Turn` ends only on
-`turn/completed` or transport loss, and then closes every item still open (P §1).
+`turn/completed`, transport loss, or the thread being closed, archived, deleted or unsubscribed from (Codex
+can drop `turn/completed` then), and then closes every item still open (P §1).
 
 **Three layers.**
 1. Generated types plus `request(method, params)` raw escape hatch. Gives goal 1.

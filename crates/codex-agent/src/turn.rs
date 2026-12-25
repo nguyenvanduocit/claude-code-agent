@@ -128,7 +128,12 @@ impl Turn {
             }
             match self.notifications.recv().await {
                 Some((turn, notification)) if turn.as_deref() == Some(self.id.as_str()) => self.take(notification),
+                // Codex can drop `turn/completed` when it takes a thread away.
+                Some((_, ServerNotification::ThreadClosed(_)))
+                | Some((_, ServerNotification::ThreadArchived(_)))
+                | Some((_, ServerNotification::ThreadDeleted(_))) => self.end(Err(Error::ThreadGone)),
                 Some(_) => {}
+                None if self.server.is_open() => self.end(Err(Error::ThreadGone)),
                 None => {
                     let exit = self.server.exit().await;
                     self.end(Err(Error::Closed { exit }));

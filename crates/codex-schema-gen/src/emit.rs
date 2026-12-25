@@ -104,7 +104,7 @@ fn types(model: &Model) -> Result<String, String> {
     for (name, item) in &model.items {
         docs(&mut out, item.doc.as_deref());
         match &item.kind {
-            Kind::Struct { fields, extra } => structure(&mut out, model, name, fields, *extra)?,
+            Kind::Struct { fields, extra, .. } => structure(&mut out, model, name, fields, *extra)?,
             Kind::Alias(ty) => {
                 let _ = writeln!(out, "pub type {name} = {};\n", path(model, ty, "")?);
             }
@@ -210,8 +210,9 @@ fn union(out: &mut String, model: &Model, name: &str, item: &Item) -> Result<(),
                 );
                 let _ = writeln!(
                     arms,
-                    "Some({value:?}) => if let Some(v) = crate::wire::decoded::<{inner}>({name:?}, body) \
-                     {{ return Ok(Self::{variant}(v)); }},"
+                    "Some({value:?}){guard} => if let Some(v) = crate::wire::decoded::<{inner}>({name:?}, body) \
+                     {{ return Ok(Self::{variant}(v)); }},",
+                    guard = merged_guard(model, inner),
                 );
             }
             let _ = writeln!(
@@ -228,7 +229,11 @@ fn union(out: &mut String, model: &Model, name: &str, item: &Item) -> Result<(),
                 let _ = writeln!(out, "{variant}({ty}),");
                 let _ = writeln!(serialize, "Self::{variant}(v) => v.serialize(s),");
                 // A nested union that lands in its own `Unknown` is a miss.
-                let guard = if open { " && crate::wire::OpenUnion::unknown(&v).is_none()" } else { "" };
+                let guard = if open {
+                    " && crate::wire::OpenUnion::unknown(&v).is_none()".to_owned()
+                } else {
+                    struct_guard(model, &ty)
+                };
                 let _ = writeln!(
                     deserialize,
                     "if let Ok(v) = serde_json::from_value::<{ty}>(raw.clone()){guard} {{ return Ok(Self::{variant}(v)); }}"
@@ -266,6 +271,38 @@ fn item_id(out: &mut String, model: &Model, variants: &[(String, String, String)
         out.push_str(&arm);
     }
     out.push_str("Self::Unknown(raw) => raw.get(\"id\").and_then(serde_json::Value::as_str),\n}\n}\n}\n\n");
+}
+
+/// An arm guard for a variant that merged alternatives: one of them has to be there.
+fn merged_guard(model: &Model, inner: &str) -> String {
+    match model.items.get(inner).map(|i| &i.kind) {
+        Some(Kind::Struct { any_of, .. }) if !any_of.is_empty() => {
+            let sets: Vec<String> = any_of.iter().map(|keys| format!("&{keys:?}")).collect();
+            format!(" if crate::wire::has_any(&body, &[{}])", sets.join(", "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// What makes a struct that decoded the wrong alternative of a union: a key its
+/// schema forbids, or a required enum such as `type` with a value it does not have.
+fn struct_guard(model: &Model, name: &str) -> String {
+    let Some(Kind::Struct { fields, closed, .. }) = model.items.get(name).map(|i| &i.kind) else {
+        return String::new();
+    };
+    let mut guard = String::new();
+    if *closed {
+        let keys: Vec<&str> = fields.iter().map(|f| f.wire.as_str()).collect();
+        let _ = write!(guard, " && crate::wire::only_keys(&raw, &{keys:?})");
+    }
+    for field in fields.iter().filter(|f| f.required && !f.nullable) {
+        if let Ty::Named(target) = &field.ty
+            && matches!(model.items.get(target).map(|i| &i.kind), Some(Kind::External { data, .. }) if data.is_empty())
+        {
+            let _ = write!(guard, " && crate::wire::OpenUnion::unknown(&v.{}).is_none()", field.ident);
+        }
+    }
+    guard
 }
 
 /// The params type of a method, and whether the method takes none.

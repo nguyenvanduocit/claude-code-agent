@@ -79,7 +79,14 @@ pub struct Field {
 }
 
 pub enum Kind {
-    Struct { fields: Vec<Field>, extra: bool },
+    Struct {
+        fields: Vec<Field>,
+        extra: bool,
+        /// The schema allows no other key.
+        closed: bool,
+        /// Alternatives merged into this struct: one of these sets of keys has to be there.
+        any_of: Vec<Vec<String>>,
+    },
     /// Strings and one-key objects: serde's externally tagged shape.
     External { units: Vec<(String, String)>, data: Vec<(String, String, Ty)> },
     /// Objects told apart by the value of `tag`: (value, variant, struct).
@@ -249,7 +256,9 @@ impl Model {
             });
         }
         let extra = schema["additionalProperties"] == Value::Bool(true) && schema["properties"].is_object();
-        Ok(Kind::Struct { fields, extra })
+        let closed = schema["additionalProperties"] == Value::Bool(false);
+        let any_of = serde_json::from_value(schema["anyOfRequired"].clone()).unwrap_or_default();
+        Ok(Kind::Struct { fields, extra, closed, any_of })
     }
 
     /// The type of a value, and whether it may be `null`. `name` is what an inline
@@ -434,13 +443,18 @@ fn variant_body(name: &str, union: &Value, alternative: &Value, tag: &str) -> Re
         }
         required.extend(part["required"].as_array().into_iter().flatten().cloned());
     }
+    let mut any_of = Vec::new();
     for choice in alternative["anyOf"].as_array().into_iter().flatten() {
+        any_of.push(choice.get("required").cloned().unwrap_or_default());
         let map = choice["properties"].as_object().ok_or_else(|| format!("{name}: an anyOf without properties"))?;
         properties.extend(map.clone());
     }
     properties.remove(tag);
     required.retain(|r| r != tag);
     let mut body = serde_json::json!({ "type": "object", "properties": properties, "required": required });
+    if !any_of.is_empty() {
+        body["anyOfRequired"] = Value::Array(any_of);
+    }
     if let Some(extra) = alternative.get("additionalProperties") {
         body["additionalProperties"] = extra.clone();
     }

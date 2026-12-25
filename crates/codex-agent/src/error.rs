@@ -51,6 +51,10 @@ pub enum Error {
         /// The server's error.
         error: RpcError,
     },
+    /// The thread was closed, archived, deleted or unsubscribed from during a
+    /// turn, so the end of the turn will not arrive.
+    #[error("the thread is gone")]
+    ThreadGone,
     /// What was to be sent did not serialize.
     #[error("json: {0}")]
     Encode(#[source] serde_json::Error),
