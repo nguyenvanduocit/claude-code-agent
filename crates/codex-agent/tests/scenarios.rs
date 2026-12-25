@@ -196,6 +196,17 @@ fn input() -> Vec<UserInput> {
     vec![UserInput::Text(UserInputText::new("go".into()))]
 }
 
+/// Whether no process has `pid`. Asked on Unix only; elsewhere the answer is yes.
+fn gone(pid: i32) -> bool {
+    #[cfg(unix)]
+    return nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err();
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 async fn scenario(name: &str, real: bool) -> Result<()> {
     let setup = setup(name, real)?;
     let accept = Arc::new(Accept(AtomicUsize::new(0)));
@@ -319,11 +330,7 @@ async fn scenario(name: &str, real: bool) -> Result<()> {
     ensure!(name == "eof_mid_turn" || error.is_none(), "turn error {error:?}");
 
     server.close().await.context("close did not end the server")?;
-    #[cfg(unix)]
-    ensure!(
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err(),
-        "the server is still running"
-    );
+    ensure!(gone(pid), "the server is still running");
     if name == "text_turn" {
         let record = std::fs::read_to_string(&setup.record)?;
         ensure!(record.contains(r#""dir":"in""#) && record.contains(r#""dir":"out""#), "record: {record}");
