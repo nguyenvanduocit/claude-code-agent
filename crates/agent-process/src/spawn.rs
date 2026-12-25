@@ -109,7 +109,19 @@ impl Process {
 
 /// Start `cmd` with piped stdio, in a process group (Windows: a job) of its own.
 /// Needs a Tokio runtime.
-pub fn spawn(mut cmd: tokio::process::Command, cfg: SpawnConfig) -> std::io::Result<Process> {
+pub fn spawn(cmd: tokio::process::Command, cfg: SpawnConfig) -> std::io::Result<Process> {
+    spawn_with(cmd, cfg, None)
+}
+
+/// [`spawn`] with `cfg.scope_env` set to `nonce`, for a caller that has to repeat
+/// the value elsewhere, such as in a CLI's own environment policy for its shell
+/// commands. `nonce` must be new for each launch: every orphan carrying it is
+/// ended with this process.
+pub fn spawn_scoped(cmd: tokio::process::Command, cfg: SpawnConfig, nonce: &str) -> std::io::Result<Process> {
+    spawn_with(cmd, cfg, Some(nonce))
+}
+
+fn spawn_with(mut cmd: tokio::process::Command, cfg: SpawnConfig, nonce: Option<&str>) -> std::io::Result<Process> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,7 +137,13 @@ pub fn spawn(mut cmd: tokio::process::Command, cfg: SpawnConfig) -> std::io::Res
         cfg.scope_env,
         cfg.env_cleared,
         cfg.shell_marker.as_ref(),
+        nonce,
     )?);
+    // Windows ends the tree through a job object, which needs no marker.
+    #[cfg(windows)]
+    if let Some(nonce) = nonce {
+        cmd.env(cfg.scope_env, nonce);
+    }
     let mut child = cmd.spawn()?;
     let pid = child.id().and_then(|id| i32::try_from(id).ok());
     #[cfg(windows)]

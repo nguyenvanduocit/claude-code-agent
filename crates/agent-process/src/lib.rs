@@ -20,7 +20,7 @@ mod win_handles;
 mod win_pipe;
 
 pub use lines::{LineReader, LineWriter, Next, SendError, WeakLineWriter};
-pub use spawn::{Process, ShellMarkerEnv, SpawnConfig, StderrSink, adopt, spawn};
+pub use spawn::{Process, ShellMarkerEnv, SpawnConfig, StderrSink, adopt, spawn, spawn_scoped};
 pub use supervisor::{Handover, OutputEnded, Supervisor};
 
 /// Lifecycle of a process's transport.

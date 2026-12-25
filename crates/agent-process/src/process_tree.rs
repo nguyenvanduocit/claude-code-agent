@@ -152,11 +152,13 @@ impl SessionMarker {
         key: &str,
         env_cleared: bool,
         shell: Option<&crate::ShellMarkerEnv>,
+        nonce: Option<&str>,
     ) -> std::io::Result<Self> {
         #[cfg(not(target_os = "macos"))]
         let _ = shell;
-        let nonce = uuid::Uuid::new_v4();
-        cmd.env(key, nonce.to_string());
+        // A fresh one unless the caller chose it; never one already on the command, which may be a parent launch's.
+        let nonce = nonce.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        cmd.env(key, &nonce);
         // What the CLI gets: an explicit value (or removal), else the host's own unless the environment is cleared.
         let cli_job = match cmd.as_std().get_envs().find(|(key, _)| *key == LAUNCHD_JOB) {
             Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
