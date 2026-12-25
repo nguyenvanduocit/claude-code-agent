@@ -39,6 +39,13 @@ pub(crate) fn is_unsupported(method: &str, error: &RpcError) -> bool {
     error.code == INVALID_REQUEST && error.message.contains(&format!("unknown variant `{method}`"))
 }
 
+/// Whether an interrupt failed only because the turn it names is not running: none
+/// is, or another one, which is not ours to stop.
+pub(crate) fn turn_is_over(error: &RpcError) -> bool {
+    error.code == INVALID_REQUEST
+        && (error.message.contains("no active turn to interrupt") || error.message.contains("expected active turn id"))
+}
+
 /// The version in `codex-agent/0.179.0 (…)`.
 pub(crate) fn parse_version(user_agent: &str) -> Option<&str> {
     let (_, rest) = user_agent.split_once('/')?;

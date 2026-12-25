@@ -14,13 +14,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use tokio::sync::Notify;
 use codex_agent::protocol::{
     AskForApproval, CommandExecutionApprovalDecision, CommandExecutionRequestApprovalParams, CommandExecutionStatus,
-    SandboxMode, ServerNotification, ThreadItem, ThreadStartParams, TurnStatus, UserInput, UserInputText,
+    SandboxMode, ServerNotification, ThreadItem, ThreadResumeParams, ThreadStartParams, TurnStatus, UserInput, UserInputText,
 };
 use codex_agent::wire::{Nullable, RequestId};
 use codex_agent::{
-    Error, Handler, HandlerFuture, Server, ServerOptions, Turn, TurnEvent, TurnOutcome, Verdict,
+    Error, Handler, HandlerFuture, InterruptOutcome, Server, ServerOptions, Turn, TurnEvent, TurnOutcome, Verdict,
 };
 
 const FAKE: &str = "CODEX_AGENT_FAKE";
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
         return fake::run(&scenario);
     }
     let real = std::env::var_os("CODEX_AGENT_REAL").is_some();
-    let shared = ["text_turn", "command_accepted", "command_declined"];
+    let shared = ["text_turn", "command_accepted", "command_declined", "interrupt_at_approval", "resume"];
     let fake_only = ["early_and_unknown", "eof_mid_turn"];
     let names = shared.iter().chain(fake_only.iter().filter(|_| !real));
     let runtime = tokio::runtime::Runtime::new()?;
@@ -61,9 +62,12 @@ impl Handler for Accept {
 
 /// What one scenario runs in; the directories live as long as it does.
 struct Setup {
-    options: ServerOptions,
     cwd: PathBuf,
     record: PathBuf,
+    home: PathBuf,
+    codex_home: PathBuf,
+    /// Set for the real `codex` only.
+    proxy: Option<String>,
     dirs: tempfile::TempDir,
     model: Option<mock_model::MockModel>,
     /// Connections that went to the proxy, which nothing should.
@@ -79,12 +83,9 @@ fn setup(name: &str, real: bool) -> Result<Setup> {
         std::fs::create_dir(dir)?;
     }
     let record = root.join("record.jsonl");
-    let mut options = ServerOptions::default();
-    options.record = Some(record.clone());
-    options.close_grace = Duration::from_secs(5);
     let proxied = Arc::new(AtomicUsize::new(0));
     let model = if real {
-        let model = mock_model::start(name.starts_with("command"))?;
+        let model = mock_model::start(name.starts_with("command") || name == "interrupt_at_approval")?;
         write_config(&codex_home, &model.url)?;
         let sink = TcpListener::bind("127.0.0.1:0")?;
         let proxy = format!("http://{}", sink.local_addr()?);
@@ -95,21 +96,37 @@ fn setup(name: &str, real: bool) -> Result<Setup> {
                 drop(connection);
             }
         });
+        Some((model, proxy))
+    } else {
+        None
+    };
+    let (proxy, model) = match model {
+        Some((model, proxy)) => (Some(proxy), Some(model)),
+        None => (None, None),
+    };
+    Ok(Setup { cwd, record, home, codex_home, proxy, dirs, model, proxied })
+}
+
+/// Options for one server of a scenario; a second one sees the same homes.
+fn options(name: &str, setup: &Setup) -> Result<ServerOptions> {
+    let mut options = ServerOptions::default();
+    options.record = Some(setup.record.clone());
+    options.close_grace = Duration::from_secs(5);
+    if let Some(proxy) = &setup.proxy {
         options.env_clear = true;
-        options.envs = vec![("PATH".into(), std::env::var_os("PATH").context("no PATH")?), ("HOME".into(), home.into())];
+        let path = std::env::var_os("PATH").context("no PATH")?;
+        options.envs = vec![("PATH".into(), path), ("HOME".into(), setup.home.clone().into())];
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            options.envs.push((key.into(), proxy.clone().into()));
+            options.envs.push((key.into(), proxy.into()));
         }
         options.envs.push(("NO_PROXY".into(), "127.0.0.1,localhost".into()));
-        options.codex_home = Some(codex_home);
+        options.codex_home = Some(setup.codex_home.clone());
         options.on_stderr = Some(Arc::new(|line: &str| eprintln!("codex: {line}")));
-        Some(model)
     } else {
         options.program = std::env::current_exe()?;
         options.envs = vec![(FAKE.into(), name.into())];
-        None
-    };
-    Ok(Setup { options, cwd, record, dirs, model, proxied })
+    }
+    Ok(options)
 }
 
 fn write_config(codex_home: &Path, url: &str) -> Result<()> {
@@ -161,14 +178,37 @@ fn completed(events: &[TurnEvent]) -> Result<&TurnOutcome> {
     }
 }
 
-async fn scenario(name: &str, real: bool) -> Result<()> {
-    let mut setup = setup(name, real)?;
-    let accept = Arc::new(Accept(AtomicUsize::new(0)));
-    if name == "command_accepted" {
-        setup.options.handler = accept.clone();
+/// Never answers, and says when it was asked.
+struct Hold(Arc<Notify>);
+
+impl Handler for Hold {
+    fn command_approval(
+        &self,
+        _: RequestId,
+        _: CommandExecutionRequestApprovalParams,
+    ) -> HandlerFuture<'_, CommandExecutionApprovalDecision> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
     }
-    let (server, _events) = Server::spawn(std::mem::take(&mut setup.options)).await?;
-    let pid = server.pid().context("no pid")?;
+}
+
+fn input() -> Vec<UserInput> {
+    vec![UserInput::Text(UserInputText::new("go".into()))]
+}
+
+async fn scenario(name: &str, real: bool) -> Result<()> {
+    let setup = setup(name, real)?;
+    let accept = Arc::new(Accept(AtomicUsize::new(0)));
+    let asked = Arc::new(Notify::new());
+    let mut first = options(name, &setup)?;
+    if name == "command_accepted" {
+        first.handler = accept.clone();
+    }
+    if name == "interrupt_at_approval" {
+        first.handler = Arc::new(Hold(asked.clone()));
+    }
+    let (mut server, _events) = Server::spawn(first).await?;
+    let mut pid = server.pid().context("no pid")?;
 
     let mut params = ThreadStartParams::new();
     params.cwd = Nullable::Value(setup.cwd.to_string_lossy().into_owned());
@@ -177,13 +217,53 @@ async fn scenario(name: &str, real: bool) -> Result<()> {
     if name == "early_and_unknown" {
         params.service_tier = Nullable::Null;
     }
-    let thread = server.start_thread(params).await?;
+    let mut thread = server.start_thread(params.clone()).await?;
     ensure!(thread.mismatches().is_empty(), "mismatches: {:?}", thread.mismatches());
-    let mut turn = thread.start_turn(vec![UserInput::Text(UserInputText::new("go".into()))]).await?;
-    let (events, error) = drive(&mut turn).await;
+    if name == "resume" {
+        let (_, error) = drive(&mut thread.start_turn(input()).await?).await;
+        ensure!(error.is_none(), "first turn: {error:?}");
+        server.close().await.context("close did not end the first server")?;
+        (server, _) = Server::spawn(options(name, &setup)?).await?;
+        pid = server.pid().context("no pid")?;
+        let mut resume = ThreadResumeParams::new(thread.id().to_owned());
+        resume.cwd = params.cwd.clone();
+        resume.approval_policy = params.approval_policy.clone();
+        resume.sandbox = params.sandbox.clone();
+        let resumed = server.resume_thread(resume).await?;
+        ensure!(resumed.id() == thread.id(), "resumed {} for {}", resumed.id(), thread.id());
+        ensure!(resumed.mismatches().is_empty(), "mismatches after resume: {:?}", resumed.mismatches());
+        thread = resumed;
+    }
+    let mut turn = thread.start_turn(input()).await?;
+    let control = turn.control();
+    let (events, error) = if name == "interrupt_at_approval" {
+        let interrupt = async {
+            asked.notified().await;
+            control.interrupt().await
+        };
+        let (driven, interrupted) = tokio::join!(drive(&mut turn), interrupt);
+        ensure!(interrupted? == InterruptOutcome::Interrupted, "not interrupted");
+        ensure!(control.interrupt().await? == InterruptOutcome::AlreadyEnded, "a second interrupt");
+        driven
+    } else {
+        drive(&mut turn).await
+    };
 
     let probe = setup.cwd.join("probe.txt");
     match name {
+        "resume" => {
+            ensure!(completed(&events)?.final_text() == Some("done"), "no reply after resume");
+        }
+        "interrupt_at_approval" => {
+            let Some(TurnEvent::Completed(outcome)) = events.last() else { bail!("no end: {events:?}") };
+            ensure!(outcome.turn.status == TurnStatus::Interrupted, "status {:?}", outcome.turn.status);
+            let status = outcome.items.iter().find_map(|i| match i {
+                ThreadItem::CommandExecution(c) => Some(c.status.clone()),
+                _ => None,
+            });
+            ensure!(status == Some(CommandExecutionStatus::Declined), "command status {status:?}");
+            ensure!(!probe.exists(), "an interrupted command ran");
+        }
         "text_turn" => {
             let outcome = completed(&events)?;
             ensure!(outcome.final_text() == Some("done"), "final text {:?}", outcome.final_text());

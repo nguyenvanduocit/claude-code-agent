@@ -116,6 +116,11 @@ pub fn run(scenario: &str) -> Result<()> {
                 overloaded = false;
                 send(&json!({ "id": request["id"], "error": { "code": -32001, "message": "overloaded" } }))?;
             }
+            Some("thread/resume") => {
+                ensure!(params["threadId"] == THREAD && params["excludeTurns"] == true, "resume params: {params}");
+                ensure!(params["approvalsReviewer"] == "user", "no reviewer: {params}");
+                reply(&request, thread_response(params)?)?;
+            }
             Some("thread/start") => {
                 ensure!(params["approvalsReviewer"] == "user", "no reviewer: {params}");
                 if scenario == "early_and_unknown" {
@@ -126,7 +131,23 @@ pub fn run(scenario: &str) -> Result<()> {
             Some("turn/start") => {
                 let response = TurnStartResponse::new(Turn::new(TURN.into(), Vec::new(), TurnStatus::InProgress));
                 match scenario {
-                    "text_turn" => {
+                    "interrupt_at_approval" => {
+                        reply(&request, response)?;
+                        started(command(CommandExecutionStatus::InProgress))?;
+                        let ask = CommandExecutionRequestApprovalParams::new("call-1".into(), 0, THREAD.into(), TURN.into());
+                        send(&json!({ "id": "ask-1", "method": "item/commandExecution/requestApproval", "params": ask }))?;
+                        let interrupt = receive(&mut lines)?.context("no interrupt")?;
+                        ensure!(
+                            interrupt["method"] == "turn/interrupt" && interrupt["params"]["turnId"] == TURN,
+                            "not an interrupt: {interrupt}"
+                        );
+                        notify("serverRequest/resolved", json!({ "threadId": THREAD, "requestId": "ask-1" }))?;
+                        completed(command(CommandExecutionStatus::Declined))?;
+                        reply(&interrupt, json!({}))?;
+                        let turn = Turn::new(TURN.into(), Vec::new(), TurnStatus::Interrupted);
+                        notify("turn/completed", TurnCompletedNotification::new(THREAD.into(), turn))?;
+                    }
+                    "text_turn" | "resume" => {
                         reply(&request, response)?;
                         started(message())?;
                         delta()?;
@@ -167,6 +188,10 @@ pub fn run(scenario: &str) -> Result<()> {
                     }
                     other => anyhow::bail!("no scenario {other}"),
                 }
+            }
+            Some("turn/interrupt") => {
+                let error = json!({ "code": -32600, "message": "no active turn to interrupt" });
+                send(&json!({ "id": request["id"], "error": error }))?;
             }
             _ => {}
         }

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::control::TurnControl;
 use crate::error::Error;
 use crate::protocol::{self, ServerNotification, ThreadItem, ThreadTokenUsage, TurnCompletedNotification};
 use crate::server::Server;
@@ -115,6 +116,11 @@ impl Turn {
     /// The id of its thread.
     pub fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+
+    /// A handle to act on the turn while this is being read.
+    pub fn control(&self) -> TurnControl {
+        TurnControl::new(self.server.clone(), self.thread_id.clone(), self.id.clone())
     }
 
     /// The next event; `None` after the turn ended or failed.

@@ -25,6 +25,10 @@
 - **Attaching to a turn that is already running** (resume from another connection) belongs to the shared-server transports, milestone 4. Pending approvals replayed by resume already reach the `Handler`.
 - **Not wrapped:** model and permission-profile lists, plan mode and structured output are params of calls that already work (`call::<ModelList>`, `collaboration_mode`, `output_schema`). Goals, thread names and sections, marketplace and injected items move to milestone 3 with history and extensions.
 
+## Already in the code
+
+Built ahead of the rest, because a first chat client needs them: `TurnControl::interrupt` (Task 2), `Settings` and `Server::resume_thread` (Task 3), and the `interrupt_at_approval` and `resume` scenarios (Task 5), run on the fake and on `codex` 0.179.0.
+
 ## Review Focus
 
 1. Interrupt while an approval is waiting: the handler's task is dropped, the item ends `declined`, the turn ends `Interrupted`, and nothing hangs (Task 5, `interrupt_at_approval`).
