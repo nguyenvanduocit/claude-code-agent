@@ -290,10 +290,10 @@ git commit -m "refactor: sessions run on agent-process"
 
 ---
 
-### Task 4: Let the maintenance bot patch the new crate
+### Task 4: Let the maintenance bot patch the new crate, and stop publishing
 
 **Files:**
-- Modify: `scripts/codex/candidate.py`, `.github/workflows/maintain.yml` (allow-list in the `release` job), `scripts/codex/fix.md`, `scripts/codex/review.md`
+- Modify: `scripts/codex/candidate.py`, `.github/workflows/maintain.yml` (allow-list in the `release` job), `scripts/codex/fix.md`, `scripts/codex/review.md`, `.github/workflows/release.yml`
 
 `scripts/codex/candidate.py` also fails today: it requires two lockfile entries at the main crate's version, and `claude-code-agent-macros` is at 0.17.1 while the main crate is at 0.17.2.
 
@@ -310,11 +310,25 @@ Bump `claude-code-agent`; bump the macros crate (and its `=` pins) only when its
 Keep `repo=$PWD`. Clone the repository into a new temporary directory and, inside the clone, add a comment line to `crates/agent-process/src/lib.rs` and add a file `crates/agent-process/tests/probe.rs` holding one comment, then run `python3 -I "$repo/scripts/codex/candidate.py" ../candidate` there (the script stays outside the clone, so it is not part of the candidate).
 Expected: `../candidate/candidate.patch` contains both files and the version file reads the next patch version of the main crate; `Cargo.lock` changed on one entry. Delete the temporary directory.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 4: Disable the crates.io publish**
+
+In `release.yml`, add `if: false` to the `rust-lang/crates-io-auth-action` step and to the `Publish` step, under this comment:
+
+```yaml
+      # Publishing to crates.io is off: claude-code-agent depends on agent-process, which is not
+      # published, and nothing is to be published for now. To turn it back on: publish agent-process
+      # once by hand with an API token, set up Trusted Publishing for it, add it to the loop below
+      # (before claude-code-agent), make the maintenance bot bump it when it patches it, and delete
+      # both `if: false` lines.
+```
+
+The `github-release` job still runs, so change its step name to `Publish GitHub release notes`.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add scripts/codex .github/workflows/maintain.yml
-git commit -m "ci: the maintenance bot patches agent-process"
+git add scripts/codex .github/workflows
+git commit -m "ci: the maintenance bot patches agent-process; crates.io publish is off"
 ```
 
 ---
@@ -350,4 +364,3 @@ Expected: no change of this plan left uncommitted.
 1. **Finishing milestone 0:** push, move downstream pins (their lockfiles gain `agent-process`), and restart a program that holds a live Claude session. The spec's "done" needs this restart.
 2. **`Detached.prompts` looks always empty** (read in the code, not run): the reader task returns right after handing over its unread bytes and its cleanup clears the prompts in flight (`src/session.rs:2951`), before `stop_driving` snapshots them (`src/session.rs:1212`). An adopted session then reports `is_busy() == false` during a running turn. This plan preserves it; fixing it is a separate change.
 3. **Exit code after adopt in one process:** the aborted watchdog drops tokio's child handle, so tokio's orphan reaper and the `waitpid` thread can both wait for the CLI. Across an `exec` there is no such reaper. Preserved as is.
-4. **Releases break once this is pushed, unless decided first.** `release.yml`, which the maintenance bot starts after tagging, publishes `claude-code-agent` to crates.io, and a crate cannot be published while a dependency of it is not on crates.io. Choose: publish `agent-process` once by hand and add it to the `release.yml` loop (the bot then also has to bump it when it patches it), or stop the publish step while "no publish" holds.
