@@ -1,7 +1,7 @@
 name: release
 
-# Push a tag `v<version>` matching Cargo.toml to publish both crates to
-# crates.io. Authentication is crates.io Trusted Publishing: no stored token.
+# Push a tag `v<version>` matching Cargo.toml to test it and create the GitHub
+# release. Publishing to crates.io is off (see the publish job).
 on:
   workflow_dispatch:
   push:

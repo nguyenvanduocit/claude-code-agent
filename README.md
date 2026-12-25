@@ -753,7 +753,7 @@ git tag -a v0.17.1 -m v0.17.1
 git push origin v0.17.1
 ```
 
-`.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then publishes both crates to crates.io. No token is stored; crates.io trusts the workflow directly.
+`.github/workflows/release.yml` runs the tests on Linux, macOS and Windows, then creates the GitHub release. Publishing to crates.io is off; the workflow says how to turn it back on.
 
 After a Claude Code update, run `python3 -I scripts/cli-parity.py` to list new CLI flags and requests the SDK doesn't support yet. For AOT executables, pass `--sdk-types /path/to/sdk.d.ts` using the official Agent SDK declaration for the matching CLI release (e.g. SDK 0.3.345 for CLI 2.1.345). Deliberate gaps and their reasons are in `scripts/cli-parity-ignore.txt`.
 
