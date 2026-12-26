@@ -21,7 +21,8 @@ use codex_agent::protocol::{
 };
 use codex_agent::wire::{Nullable, RequestId};
 use codex_agent::{
-    Error, Handler, HandlerFuture, InterruptOutcome, Server, ServerOptions, Turn, TurnEvent, TurnOutcome, Verdict,
+    Error, Handler, HandlerFuture, InterruptOutcome, LiveEvent, Server, ServerOptions, Speaker, Thread, Turn, TurnEvent,
+    TurnOutcome, Verdict,
 };
 
 const FAKE: &str = "CODEX_AGENT_FAKE";
@@ -33,7 +34,7 @@ fn main() -> Result<()> {
     }
     let real = std::env::var_os("CODEX_AGENT_REAL").is_some();
     let shared = ["text_turn", "command_accepted", "command_declined", "interrupt_at_approval", "resume"];
-    let fake_only = ["early_and_unknown", "eof_mid_turn"];
+    let fake_only = ["early_and_unknown", "eof_mid_turn", "live", "live_refused"];
     let names = shared.iter().chain(fake_only.iter().filter(|_| !real));
     let runtime = tokio::runtime::Runtime::new()?;
     for name in names {
@@ -207,6 +208,36 @@ fn gone(pid: i32) -> bool {
     }
 }
 
+/// A conversation from the offer to the hang-up, or one the server refuses.
+async fn talk(thread: &Thread, refused: bool) -> Result<()> {
+    let started = thread.start_live("offer".to_owned()).await;
+    if refused {
+        ensure!(matches!(started, Err(Error::Live(ref m)) if m == "no voice today"), "refused: {:?}", started.err());
+        return Ok(());
+    }
+    let mut live = started?;
+    ensure!(live.answer_sdp() == "answer", "answer {}", live.answer_sdp());
+    let mut events = Vec::new();
+    while let Some(event) = live.next().await {
+        let event = event?;
+        // The turn the request started is over: hang up.
+        if matches!(&event, LiveEvent::Notification(n) if matches!(**n, ServerNotification::TurnCompleted(_))) {
+            live.control().stop().await?;
+        } else if !matches!(event, LiveEvent::Notification(_)) {
+            events.push(event);
+        }
+    }
+    let text = || "list the files".to_owned();
+    let wanted = [
+        LiveEvent::Heard { speaker: Speaker::User, delta: "list".to_owned() },
+        LiveEvent::Said { speaker: Speaker::User, text: text() },
+        LiveEvent::Asked { text: text() },
+        LiveEvent::Ended { reason: Some("requested".to_owned()) },
+    ];
+    ensure!(events == wanted, "events {events:?}");
+    Ok(())
+}
+
 async fn scenario(name: &str, real: bool) -> Result<()> {
     let setup = setup(name, real)?;
     let accept = Arc::new(Accept(AtomicUsize::new(0)));
@@ -244,6 +275,11 @@ async fn scenario(name: &str, real: bool) -> Result<()> {
         ensure!(resumed.id() == thread.id(), "resumed {} for {}", resumed.id(), thread.id());
         ensure!(resumed.mismatches().is_empty(), "mismatches after resume: {:?}", resumed.mismatches());
         thread = resumed;
+    }
+    if name.starts_with("live") {
+        talk(&thread, name == "live_refused").await?;
+        server.close().await.context("close did not end the server")?;
+        return Ok(());
     }
     let mut turn = thread.start_turn(input()).await?;
     let control = turn.control();

@@ -55,6 +55,9 @@ pub enum Error {
     /// turn, so the end of the turn will not arrive.
     #[error("the thread is gone")]
     ThreadGone,
+    /// A spoken conversation failed, in the server's words.
+    #[error("the conversation failed: {0}")]
+    Live(String),
     /// What was to be sent did not serialize.
     #[error("json: {0}")]
     Encode(#[source] serde_json::Error),

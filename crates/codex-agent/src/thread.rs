@@ -53,6 +53,10 @@ impl Server {
 }
 
 impl Thread {
+    pub(crate) fn server(&self) -> &Server {
+        &self.server
+    }
+
     /// The thread's id: what resuming it takes.
     pub fn id(&self) -> &str {
         &self.id

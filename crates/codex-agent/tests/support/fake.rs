@@ -189,6 +189,32 @@ pub fn run(scenario: &str) -> Result<()> {
                     other => anyhow::bail!("no scenario {other}"),
                 }
             }
+            Some("thread/realtime/start") => {
+                ensure!(params["transport"] == json!({ "type": "webrtc", "sdp": "offer" }), "transport: {params}");
+                ensure!(params["threadId"] == THREAD && params["version"] == "v3", "params: {params}");
+                let realtime = |name: &str, params: Value| {
+                    let mut params = params;
+                    params["threadId"] = json!(THREAD);
+                    notify(&format!("thread/realtime/{name}"), params)
+                };
+                if scenario == "live_refused" {
+                    reply(&request, json!({}))?;
+                    realtime("error", json!({ "message": "no voice today" }))?;
+                    continue;
+                }
+                // The answer may beat the reply.
+                realtime("sdp", json!({ "sdp": "answer" }))?;
+                reply(&request, json!({}))?;
+                realtime("transcript/delta", json!({ "role": "user", "delta": "list" }))?;
+                realtime("transcript/done", json!({ "role": "user", "text": "list the files" }))?;
+                let handoff = json!({ "type": "handoff_request", "input_transcript": "list the files" });
+                realtime("itemAdded", json!({ "item": handoff }))?;
+                finish()?;
+            }
+            Some("thread/realtime/stop") => {
+                reply(&request, json!({}))?;
+                notify("thread/realtime/closed", json!({ "threadId": THREAD, "reason": "requested" }))?;
+            }
             Some("turn/interrupt") => {
                 let error = json!({ "code": -32600, "message": "no active turn to interrupt" });
                 send(&json!({ "id": request["id"], "error": error }))?;
