@@ -1292,6 +1292,12 @@ pub struct ResultMessage {
     /// What the API refused a failed call for, as an identifier: `"usage_limit_reached"`, `"token_revoked"`, ….
     #[serde(default)]
     pub api_error: Option<String>,
+    /// The response body's `error.type` of the API error that ended the turn, e.g. `"permission_error"`.
+    #[serde(default)]
+    pub api_error_type: Option<String>,
+    /// The API's own code for that error, e.g. `"oauth_not_allowed_for_organization"`.
+    #[serde(default)]
+    pub api_error_code: Option<String>,
     /// Output matching `Initialize::json_schema`.
     #[serde(default)]
     pub structured_output: Option<serde_json::Value>,
@@ -1311,6 +1317,10 @@ pub struct ResultMessage {
     /// Fields not named above.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+pub(crate) fn refuses_account(error_type: Option<&str>, code: Option<&str>) -> bool {
+    error_type == Some("billing_error") || code == Some("oauth_not_allowed_for_organization")
 }
 
 /// Reason a permission denial carried no automatic verdict.
@@ -1352,6 +1362,13 @@ impl ResultMessage {
     #[must_use]
     pub fn usage_limit_reached(&self) -> bool {
         self.api_error.as_deref() == Some("usage_limit_reached")
+    }
+
+    /// Whether the API refused the account itself (its plan ended, a payment is past due, its organization does
+    /// not allow it): the same request succeeds on another account.
+    #[must_use]
+    pub fn account_refused(&self) -> bool {
+        refuses_account(self.api_error_type.as_deref(), self.api_error_code.as_deref())
     }
 
     /// Why the denial at this index had no automatic verdict, when reported.

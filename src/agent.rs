@@ -175,6 +175,10 @@ pub struct TurnResult {
     pub terminal_reason: Option<String>,
     /// What the API refused a failed call for (`api_error`, e.g. "usage_limit_reached").
     pub api_error: Option<String>,
+    /// The `error.type` of the API error that ended the turn.
+    pub api_error_type: Option<String>,
+    /// The API's own code for that error.
+    pub api_error_code: Option<String>,
     /// Tool calls the permission system denied.
     pub permission_denials: Vec<serde_json::Value>,
     /// Set when the CLI started the turn itself (e.g. after a background
@@ -197,6 +201,12 @@ impl TurnResult {
     #[must_use]
     pub fn usage_limit_reached(&self) -> bool {
         self.api_error.as_deref() == Some("usage_limit_reached")
+    }
+
+    /// Whether the API refused the account itself, so only another account can run the turn.
+    #[must_use]
+    pub fn account_refused(&self) -> bool {
+        crate::protocol::refuses_account(self.api_error_type.as_deref(), self.api_error_code.as_deref())
     }
 
     /// Why the denial at this index had no automatic verdict, when reported.
@@ -226,6 +236,8 @@ impl From<&ResultMessage> for TurnResult {
             stop_reason: r.stop_reason.clone(),
             terminal_reason: r.terminal_reason.clone(),
             api_error: r.api_error.clone(),
+            api_error_type: r.api_error_type.clone(),
+            api_error_code: r.api_error_code.clone(),
             permission_denials: r.permission_denials.clone(),
             origin: r.origin.clone(),
             user_message_uuids: r.user_message_uuids.clone(),
