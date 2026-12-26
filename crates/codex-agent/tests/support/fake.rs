@@ -209,6 +209,8 @@ pub fn run(scenario: &str) -> Result<()> {
                 realtime("transcript/done", json!({ "role": "user", "text": "list the files" }))?;
                 let handoff = json!({ "type": "handoff_request", "input_transcript": "list the files" });
                 realtime("itemAdded", json!({ "item": handoff }))?;
+                let turn = Turn::new(TURN.into(), Vec::new(), TurnStatus::InProgress);
+                notify("turn/started", json!({ "threadId": THREAD, "turn": turn }))?;
                 finish()?;
             }
             Some("thread/realtime/stop") => {

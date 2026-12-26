@@ -183,6 +183,30 @@ impl Turn {
     }
 }
 
+/// The turns that start on a thread, whoever starts them: a spoken conversation starts
+/// its own. A turn of [`Thread::start_turn`](crate::Thread::start_turn) is among them.
+pub struct Turns {
+    server: Server,
+    thread_id: String,
+    starts: mpsc::UnboundedReceiver<Started>,
+}
+
+impl Turns {
+    pub(crate) fn new(server: Server, thread_id: String) -> Self {
+        let starts = server.subscribe_starts(&thread_id);
+        Self { server, thread_id, starts }
+    }
+
+    /// The next turn, from its first event; `None` once the thread or the server is gone.
+    pub async fn next(&mut self) -> Option<Turn> {
+        let (id, notifications) = self.starts.recv().await?;
+        Some(Turn::new(self.server.clone(), id, self.thread_id.clone(), notifications))
+    }
+}
+
+/// A turn that started: its id, and what is said of its thread from then on.
+pub(crate) type Started = (String, mpsc::UnboundedReceiver<Routed>);
+
 /// A thread's notification with its turn id.
 pub(crate) type Routed = (Option<String>, ServerNotification);
 

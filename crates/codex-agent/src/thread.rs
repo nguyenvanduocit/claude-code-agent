@@ -6,9 +6,10 @@ use crate::protocol::methods::{Method, ThreadResume, ThreadStart, TurnStart};
 use crate::protocol::{ThreadResumeParams, ThreadStartParams, TurnStartParams, UserInput};
 use crate::server::Server;
 use crate::settings::Settings;
-use crate::turn::Turn;
+use crate::turn::{Turn, Turns};
 
-/// A conversation on a server.
+/// A conversation on a server. Clones are of the same one.
+#[derive(Clone)]
 pub struct Thread {
     server: Server,
     id: String,
@@ -70,6 +71,11 @@ impl Thread {
     /// Requested settings the server did not apply.
     pub fn mismatches(&self) -> &[SettingMismatch] {
         &self.mismatches
+    }
+
+    /// Follow the turns that start from now on.
+    pub fn turns(&self) -> Turns {
+        Turns::new(self.server.clone(), self.id.clone())
     }
 
     /// Start a turn with this input.

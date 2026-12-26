@@ -210,6 +210,7 @@ fn gone(pid: i32) -> bool {
 
 /// A conversation from the offer to the hang-up, or one the server refuses.
 async fn talk(thread: &Thread, refused: bool) -> Result<()> {
+    let mut turns = thread.turns();
     let started = thread.start_live("offer".to_owned()).await;
     if refused {
         ensure!(matches!(started, Err(Error::Live(ref m)) if m == "no voice today"), "refused: {:?}", started.err());
@@ -235,6 +236,8 @@ async fn talk(thread: &Thread, refused: bool) -> Result<()> {
         LiveEvent::Ended { reason: Some("requested".to_owned()) },
     ];
     ensure!(events == wanted, "events {events:?}");
+    let outcome = turns.next().await.context("no turn")?.outcome().await?;
+    ensure!(outcome.final_text() == Some("done"), "spoken turn {outcome:?}");
     Ok(())
 }
 

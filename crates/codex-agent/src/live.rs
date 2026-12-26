@@ -50,8 +50,8 @@ pub enum LiveEvent {
         /// The whole text.
         text: String,
     },
-    /// The voice passed this request to the thread. Codex starts a turn for it, or
-    /// steers the running one, and has the voice speak the answer.
+    /// The voice passed this request to the thread. Codex starts a turn for it, which
+    /// [`Thread::turns`] follows, or steers the running one, and has the voice speak the answer.
     Asked {
         /// The request.
         text: String,

@@ -17,7 +17,7 @@ use crate::protocol::methods::{Initialize, Method};
 use crate::protocol::{InitializeCapabilities, InitializeParams, InitializeResponse, ServerNotification};
 use crate::record::Recorder;
 use crate::rpc::{self, Incoming};
-use crate::turn::{Routed, turn_of};
+use crate::turn::{Routed, Started, turn_of};
 use crate::wire::{Nullable, RequestId};
 use crate::{policy, record};
 
@@ -45,6 +45,8 @@ struct Routes {
     events: Vec<mpsc::UnboundedSender<ServerNotification>>,
     /// Turns following a thread, by thread id.
     threads: Vec<(String, mpsc::UnboundedSender<Routed>)>,
+    /// Who takes the turns that start on a thread, by thread id.
+    starts: Vec<(String, mpsc::UnboundedSender<Started>)>,
     /// Server requests being answered.
     answering: HashMap<RequestId, AbortHandle>,
 }
@@ -94,6 +96,20 @@ impl Shared {
         let notification = ServerNotification::decode(method, params);
         let mut routes = self.routes();
         let Some(routes) = routes.as_mut() else { return };
+        if method == "turn/started"
+            && let (Some(thread), Some(turn)) = (&thread, &turn)
+        {
+            let (threads, id) = (&mut routes.threads, turn);
+            // Followed from here on, before this notification goes out, so none of the turn is missed.
+            routes.starts.retain(|(of, tx)| {
+                if of != thread {
+                    return !tx.is_closed();
+                }
+                let (follow, notifications) = mpsc::unbounded_channel();
+                threads.push((thread.clone(), follow));
+                tx.send((id.clone(), notifications)).is_ok()
+            });
+        }
         if let Some(task) = withdrawn.and_then(|id| routes.answering.remove(&id)) {
             task.abort();
         }
@@ -308,6 +324,7 @@ impl Server {
             pending: HashMap::new(),
             events: vec![events_tx],
             threads: Vec::new(),
+            starts: Vec::new(),
             answering: HashMap::new(),
         };
         let shared = Arc::new(Shared {
@@ -391,6 +408,7 @@ impl Server {
             && let Some(routes) = self.inner.shared.routes().as_mut()
         {
             routes.threads.retain(|(id, _)| *id != thread);
+            routes.starts.retain(|(id, _)| *id != thread);
         }
         Ok(result)
     }
@@ -403,6 +421,15 @@ impl Server {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(routes) = self.inner.shared.routes().as_mut() {
             routes.threads.push((thread_id.to_owned(), tx));
+        }
+        rx
+    }
+
+    /// The turns that start on a thread from now on.
+    pub(crate) fn subscribe_starts(&self, thread_id: &str) -> mpsc::UnboundedReceiver<Started> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Some(routes) = self.inner.shared.routes().as_mut() {
+            routes.starts.push((thread_id.to_owned(), tx));
         }
         rx
     }

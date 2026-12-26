@@ -26,5 +26,5 @@ pub use policy::SettingMismatch;
 pub use server::{Events, Server, Timeout};
 pub use settings::Settings;
 pub use thread::Thread;
-pub use turn::{Turn, TurnEvent, TurnOutcome};
+pub use turn::{Turn, TurnEvent, TurnOutcome, Turns};
 pub use voice::{LocalVoice, VoiceError, VoiceLevels};
