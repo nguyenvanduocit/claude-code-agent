@@ -62,7 +62,21 @@ fn main() {
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
         Ok("idle_cli") => {
             handshake();
+            // A prompt is never answered; an interrupt first echoes the last one, as the CLI does.
+            let mut held = None;
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                if msg["type"] == "user" {
+                    held = Some(msg);
+                    continue;
+                }
+                if msg["request"]["subtype"] == "interrupt"
+                    && let Some(mut echo) = held.take()
+                {
+                    echo["session_id"] = "s".into();
+                    echo["isReplay"] = true.into();
+                    emit(&echo);
+                }
                 answer(&line);
             }
         }
@@ -313,6 +327,8 @@ fn pid_file(name: &str) -> std::path::PathBuf {
 async fn detach_then_adopt_keeps_the_cli() {
     let session = Session::spawn(opts("idle_cli", &[]), Initialize::default()).await.expect("spawn idle cli");
     let pid = session.pid().expect("cli pid");
+    // The idle CLI never ends a turn, so this prompt is still in flight at the detach.
+    session.send_prompt(&claude_code_agent::protocol::UserMessage::text("held")).await.expect("send");
     let (detached, pipes) = session.detach().await.expect("detach");
     assert!(matches!(session.interrupt().await, Err(SessionError::Closed)));
     drop(session);
@@ -327,7 +343,11 @@ async fn detach_then_adopt_keeps_the_cli() {
     let adopted = Session::adopt(detached, pipes, opts("idle_cli", &[])).await.expect("adopt");
     assert_eq!(adopted.pid(), Some(pid));
     assert!(alive(pid));
+    assert!(adopted.is_busy(), "the prompt in flight was lost across the detach");
+    let mut frames = adopted.subscribe();
     adopted.interrupt().await.expect("the adopted CLI answers");
+    let echo = tokio::time::timeout(Duration::from_secs(10), frames.recv()).await.expect("echo in time").expect("echo");
+    assert!(matches!(&*echo, InboundMessage::User(user) if user.host_sent), "not the host's own prompt: {echo:?}");
     adopted.close().await;
     wait_for(|| (!alive(pid)).then_some(()));
 }

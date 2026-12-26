@@ -813,7 +813,7 @@ impl Session {
         startup_settings: Option<serde_json::Value>,
     ) -> Result<Self> {
         init.hooks = opts.hooks.initialize_config();
-        let session = Self::start(process, opts, record);
+        let session = Self::start(process, opts, record, Arc::default());
         let body = serde_json::to_value(&init)?;
         let mut body = with_subtype(body, "initialize");
         let require_confirmation = startup_settings.is_some();
@@ -831,13 +831,18 @@ impl Session {
     }
 
     /// Run the session's reader, writer and watchdog over `transport`, without the handshake.
-    fn start(process: Process, opts: SessionOptions, record: Option<tokio::fs::File>) -> Self {
+    /// `prompts`: those already in flight, counted before the reader handles its first line.
+    fn start(
+        process: Process,
+        opts: SessionOptions,
+        record: Option<tokio::fs::File>,
+        prompts: Arc<PromptsInFlight>,
+    ) -> Self {
         let (supervisor, writer, lines) = process.start(opts.max_frame_bytes, CLOSE_GRACE);
         let fanout = Arc::new(std::sync::Mutex::new(Fanout::default()));
         let session_id = Arc::new(RwLock::new(None));
         let pending: Arc<Pending> = Arc::new(DashMap::new());
         let (reader_done_tx, reader_done) = watch::channel(false);
-        let prompts = Arc::new(PromptsInFlight::default());
 
         let responder = Arc::new(Responder {
             stdin: writer.downgrade(),
@@ -956,7 +961,11 @@ impl Session {
             .detach(&self.0.writer, DETACH_GRACE)
             .await
             .map_err(|_| SessionError::NotDetachable("the CLI's output ended"))?;
-        self.0.reader.abort();
+        // The reader ends by itself once it has handled every line it read: what it knows is complete then.
+        let mut done = self.0.reader_done.clone();
+        if tokio::time::timeout(DETACH_GRACE, done.wait_for(|d| *d)).await.is_err() {
+            self.0.reader.abort();
+        }
         let mut stdout = Vec::new();
         for line in carried {
             stdout.extend_from_slice(line.as_bytes());
@@ -1006,7 +1015,9 @@ impl Session {
     /// with the detached session's state.
     #[cfg(any(unix, windows))]
     async fn adopted(process: Process, detached: Detached, opts: SessionOptions) -> Self {
-        let session = Self::start(process, opts, None);
+        let prompts = Arc::new(PromptsInFlight::default());
+        prompts.restore(detached.prompts);
+        let session = Self::start(process, opts, None, prompts);
         *session.0.session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner) = detached.session_id;
         session.0.next_request_id.store(detached.next_request_id, Ordering::Relaxed);
         if let Some(init) = detached.initialize_response {
@@ -1020,7 +1031,6 @@ impl Session {
             None => ModelSelection::Unknown,
         };
         session.0.retire.store(detached.retire, Ordering::Release);
-        session.0.prompts.restore(detached.prompts);
         if let (Some(grants), Some(kept)) = (&session.0.responder.dynamic_grants, detached.dynamic_grants) {
             *grants.write().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
         }
@@ -2108,18 +2118,24 @@ struct Reader {
 async fn read_loop(mut lines: LineReader, reader: Reader) {
     let Reader { record, fanout, session_id, pending, prompts, responder, done } = reader;
     // Runs on EOF and on a panic alike, so streams and waiters never hang.
-    let cleanup = ReaderCleanup {
+    let mut cleanup = ReaderCleanup {
         fanout: fanout.clone(),
         pending,
         prompts: prompts.clone(),
         responder: responder.clone(),
         done,
+        handed_over: false,
     };
     let mut record = record.map(BufWriter::new);
     loop {
         let line = match lines.next().await {
             Ok(Next::Line(line)) => line,
-            Ok(Next::Eof | Next::Detached) => break,
+            Ok(Next::Eof) => break,
+            Ok(Next::Detached) => {
+                // The CLI and its turns go on, for whoever adopts it.
+                cleanup.handed_over = true;
+                break;
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     tracing::warn!(error = %e, "stopping the stdout reader");
@@ -2243,13 +2259,17 @@ struct ReaderCleanup {
     prompts: Arc<PromptsInFlight>,
     responder: Arc<Responder>,
     done: watch::Sender<bool>,
+    /// The output was not read to its end: another reader takes over.
+    handed_over: bool,
 }
 
 impl Drop for ReaderCleanup {
     fn drop(&mut self) {
         // Before the streams end: a caller that has seen its stream close
         // must not find `is_busy()` still counting that prompt.
-        self.prompts.clear();
+        if !self.handed_over {
+            self.prompts.clear();
+        }
         {
             let mut f = lock(&self.fanout);
             f.ended = true;
