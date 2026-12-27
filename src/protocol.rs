@@ -1212,6 +1212,15 @@ impl InboundUserMessage {
         }
     }
 
+    /// Whether the text is what a command run inside the CLI printed
+    /// (`<local-command-stdout>…`), not a prompt. The CLI echoes one with
+    /// `isReplay` and outside any turn when `set_model` changes the model of
+    /// a conversation under way.
+    #[must_use]
+    pub fn is_command_output(&self) -> bool {
+        self.text().starts_with("<local-command-")
+    }
+
     /// The `tool_result` blocks of this frame.
     #[must_use]
     pub fn tool_results(&self) -> Vec<InboundToolResult> {

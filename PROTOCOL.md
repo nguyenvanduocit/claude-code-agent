@@ -72,6 +72,7 @@ A prompt is a `user` frame with a `uuid` the host chooses:
 ```
 
 - The CLI echoes the prompt inside its turn as a `user` frame with `isReplay: true` and the same `uuid`: first for a normal prompt, last for a slash command.
+- `set_model` in a conversation under way also gives a `user` frame with `isReplay: true`: `<local-command-stdout>Set model to …</local-command-stdout>`, with `local_command_run: {command, args}` (2.1.358). It is no prompt and no turn follows; `IncomingPrompt` leaves it out.
 - A turn ends with one `result` frame. `subtype` is `success` or `error_*`; `is_error` is set for a failed turn, including a failed API call reported as `success`.
 - `result.user_message_uuids` lists the prompts the turn answered. It holds several when the CLI merged prompts sent close together into one turn.
 - A `result` with an `origin` field ends a turn the CLI started itself. It answers no prompt.

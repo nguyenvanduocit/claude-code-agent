@@ -64,7 +64,11 @@ impl IncomingPrompt {
     /// main thread that the host did not send. A prompt sent with
     /// `Agent::prompt` or `Session::send_prompt` is never one.
     pub(crate) fn from_frame(frame: &InboundUserMessage) -> Option<Self> {
-        if frame.is_replay != Some(true) || frame.host_sent || frame.parent_tool_use_id.is_some() {
+        if frame.is_replay != Some(true)
+            || frame.host_sent
+            || frame.parent_tool_use_id.is_some()
+            || frame.is_command_output()
+        {
             return None;
         }
         let content = frame.text();
@@ -450,6 +454,12 @@ mod tests {
         assert_eq!((p.content.as_str(), p.peer, p.wakeup_source.as_deref()), ("wake up", None, Some("loop_wakeup")));
         // Remote Control or anything else foreign: incoming, no sender.
         assert_eq!(IncomingPrompt::from_frame(&frame(json!({}))).expect("incoming").peer, None);
+        // What `set_model` printed, as Claude Code 2.1.358 echoes it: no turn follows.
+        let printed = json!({
+            "message": { "role": "user", "content": "<local-command-stdout>Set model to `sonnet`</local-command-stdout>" },
+            "local_command_run": { "command": "model", "args": "sonnet" },
+        });
+        assert_eq!(IncomingPrompt::from_frame(&frame(printed)), None);
         // Not an echo, a subagent's, or the host's own.
         assert_eq!(IncomingPrompt::from_frame(&frame(json!({ "isReplay": false }))), None);
         assert_eq!(IncomingPrompt::from_frame(&frame(json!({ "parent_tool_use_id": "t" }))), None);

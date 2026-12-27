@@ -66,7 +66,7 @@ fn read(line: &str, sidechain: bool) -> Vec<Entry> {
         let written_by_claude_code = v["isMeta"] == true
             || v["isCompactSummary"] == true
             || text.starts_with("<command-")
-            || text.starts_with("<local-command-");
+            || u.is_command_output();
         return if written_by_claude_code || text.trim().is_empty() {
             vec![]
         } else {

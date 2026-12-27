@@ -483,7 +483,10 @@ impl Agent {
                         // belongs to it. A merged turn echoes its prompts
                         // back to back, so ours still starts the stream.
                         InboundMessage::User(u)
-                            if u.is_replay == Some(true) && u.parent_tool_use_id.is_none() && u.uuid.is_some() =>
+                            if u.is_replay == Some(true)
+                                && u.parent_tool_use_id.is_none()
+                                && u.uuid.is_some()
+                                && !u.is_command_output() =>
                         {
                             held.clear();
                             foreign = true;
