@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.17.1"
+claude-code-agent = "0.18"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -242,7 +242,11 @@ Pass `UserMessage::text("hello").with_timestamp("2026-11-20T07:03:32Z")` to `Age
 Drop the stream to cancel its prompt. A prompt still waiting in line is removed; a running one is stopped. Other prompts keep going.
 
 - `session.interrupt()` stops whatever is running.
-- `session.interrupt_all()` also removes every waiting prompt.
+- `session.interrupt_all()` also removes every waiting prompt. It fails with code `unsupported_capability` if the CLI kept the queue.
+- `session.interrupt_with_receipt()` says which queued prompts survive (`still_queued`) and which were put back (`put_back`).
+- A `Priority::Next` prompt that the running turn has taken in is cancelled if that turn is interrupted. Build it with `.requeue_if_interrupted(window)` to have it run in its own turn instead, when the interrupt comes within `window` of the turn taking it in.
+- `session.send_queued_now(uuid)` hands a waiting prompt to the model now without stopping background work (CLIs that list `interrupt_send_now_v1`).
+- `CommandLifecycle::from_frame` reads where each prompt stands: queued, started, completed or cancelled.
 - `UserMessage::with_priority(Priority::Now)` stops the running prompt and starts yours right away.
 
 ## Adding to the conversation between prompts

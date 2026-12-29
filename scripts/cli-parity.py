@@ -8,6 +8,10 @@ Compares the installed `claude` binary against `src/`:
   - every public field of those requests, and of the user-message schema,
     must appear in src/ as a "wire_name" literal or a snake_case identifier
     (`subtype.field` / `user.field` in the report)
+  - every capability the CLI lists, in its answer to initialize or in the
+    `system` init frame, must appear in src/ as a "name" literal or a `name`
+    mention in a doc comment
+    (`capability:name` in the report and the ignore file)
 Entries listed in scripts/cli-parity-ignore.txt (with a reason) are skipped.
 A name found in src/ only proves the SDK mentions it, not that it is wired
 correctly; live runs verify behaviour.
@@ -16,11 +20,14 @@ Usage: python3 -I scripts/cli-parity.py   (exit 1 when gaps remain)
 Run it after each Claude Code update.
 """
 import argparse
+import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -218,6 +225,47 @@ def declaration_schemas(text):
     return schemas
 
 
+def capabilities_in(lines):
+    """Capability names from the CLI's stdout, up to the `system` init frame.
+    Returns None without that frame: the list would be incomplete."""
+    names = set()
+    for line in lines:
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            continue
+        if frame.get("type") == "control_response":
+            names.update((frame["response"].get("response") or {}).get("capabilities", []))
+        elif frame.get("type") == "system" and frame.get("subtype") == "init":
+            names.update(frame.get("capabilities", []))
+            return sorted(names)
+    return None
+
+
+def cli_capabilities():
+    """Ask the installed CLI in a throwaway HOME. The model address is closed:
+    the init frame comes before the first request."""
+    frames = [
+        {"type": "control_request", "request_id": "parity", "request": {"subtype": "initialize"}},
+        {"type": "user", "uuid": "00000000-0000-4000-8000-000000000001", "parent_tool_use_id": None,
+         "message": {"role": "user", "content": "parity"}},
+    ]
+    with tempfile.TemporaryDirectory() as home:
+        env = {"PATH": os.environ["PATH"], "HOME": home, "CLAUDE_CONFIG_DIR": home,
+               "ANTHROPIC_API_KEY": "parity", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
+               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_MAX_RETRIES": "0"}
+        cli = subprocess.Popen(
+            ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+             "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"],
+            cwd=home, env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            out, _ = cli.communicate("".join(json.dumps(f) + "\n" for f in frames), timeout=60)
+        except subprocess.TimeoutExpired:
+            cli.kill()
+            out, _ = cli.communicate()
+    return capabilities_in(out.splitlines())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk-types", type=pathlib.Path, help="sdk.d.ts from the matching official Agent SDK release")
@@ -274,7 +322,16 @@ def main():
         print(f"  {f}")
     for gap in gaps:
         print(f"  missing contract: {gap}")
-    sys.exit(1 if gaps or missing_hooks or missing_flags or missing_subtypes or missing_fields else 0)
+    capabilities = cli_capabilities()
+    if capabilities is None:
+        sys.exit("Incomplete CLI scan. The CLI sent no system init frame.")
+    missing_capabilities = [c for c in capabilities if f'"{c}"' not in src and f"`{c}`" not in src
+                            and f"capability:{c}" not in skip]
+    print(f"capabilities: {len(capabilities)} listed, {len(missing_capabilities)} not covered")
+    for c in missing_capabilities:
+        print(f"  {c}")
+    sys.exit(1 if (gaps or missing_hooks or missing_flags or missing_subtypes or missing_fields
+                   or missing_capabilities) else 0)
 
 
 if __name__ == "__main__":

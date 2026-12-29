@@ -71,7 +71,8 @@ pub enum SessionError {
         /// The CLI's error message.
         error: String,
         /// The CLI's `error_code`, e.g. `side_question_busy`; `None` when it
-        /// sent none or the SDK refused the request itself.
+        /// sent none. A request the SDK refused itself has `None`, or
+        /// `unsupported_capability` when the CLI does not list what it needs.
         code: Option<String>,
     },
     /// No answer to the control request (named by its `subtype`) in time
@@ -126,6 +127,8 @@ pub struct Detached {
     prompts: Vec<(String, Option<String>)>,
     dynamic_grants: Option<Vec<String>>,
     code_mode_active: Option<bool>,
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 /// Windows: what [`Session::detach`] hands over besides [`Detached`]. Every
@@ -572,9 +575,23 @@ impl BoundedEvents {
 #[derive(Default)]
 struct Fanout {
     code_mode_active: Option<bool>,
+    /// `capabilities` of the latest `system` init frame.
+    capabilities: Vec<String>,
     subs: Vec<mpsc::UnboundedSender<Arc<InboundMessage>>>,
     observers: Vec<(mpsc::Sender<Arc<InboundMessage>>, Arc<AtomicBool>)>,
     ended: bool,
+}
+
+impl Fanout {
+    /// Take over what the previous owner read from `system` init frames. The
+    /// reader already runs, and a frame it has read since is newer.
+    #[cfg(any(unix, windows))]
+    fn restore_init(&mut self, code_mode_active: Option<bool>, capabilities: Vec<String>) {
+        if self.code_mode_active.is_none() {
+            self.code_mode_active = code_mode_active;
+            self.capabilities = capabilities;
+        }
+    }
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -976,6 +993,11 @@ impl Session {
             ModelSelection::Known(m) => Some(m.clone()),
             ModelSelection::Unknown => None,
         };
+        // Read under one lock: two in one expression would deadlock.
+        let (code_mode_active, capabilities) = {
+            let fanout = lock(&self.0.fanout);
+            (fanout.code_mode_active, fanout.capabilities.clone())
+        };
         let detached = Detached {
             pid: self.0.supervisor.pid().ok_or(SessionError::NotDetachable("the CLI's pid is unknown"))?,
             stdout,
@@ -992,7 +1014,8 @@ impl Session {
                 .dynamic_grants
                 .as_ref()
                 .map(|g| g.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
-            code_mode_active: lock(&self.0.fanout).code_mode_active,
+            code_mode_active,
+            capabilities,
         };
         Ok(detached)
     }
@@ -1034,7 +1057,7 @@ impl Session {
         if let (Some(grants), Some(kept)) = (&session.0.responder.dynamic_grants, detached.dynamic_grants) {
             *grants.write().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
         }
-        lock(&session.0.fanout).code_mode_active = detached.code_mode_active;
+        lock(&session.0.fanout).restore_init(detached.code_mode_active, detached.capabilities);
         session
     }
 
@@ -1089,6 +1112,39 @@ impl Session {
         self.control(&serde_json::json!({ "subtype": "interrupt" })).await.map(|_| ())
     }
 
+    /// [`Session::interrupt`], returning what the CLI says survives it.
+    pub async fn interrupt_with_receipt(&self) -> Result<crate::protocol::InterruptReceipt> {
+        let reply = self.control(&serde_json::json!({ "subtype": "interrupt" })).await?;
+        Ok(serde_json::from_value(reply)?)
+    }
+
+    /// Hand the waiting prompt `message_uuid` (`None`: any) to the model now,
+    /// as the terminal's send-now key does. It is not a stop: nothing queued
+    /// is cancelled and background work goes on.
+    ///
+    /// Fails with code `unsupported_capability`, sending nothing, unless the
+    /// CLI lists `interrupt_send_now_v1`: another would take the request as a
+    /// plain interrupt. `Ok(None)`: the answer did not say what happened, as
+    /// when a client relays to a hosted session.
+    /// Source: Agent SDK 0.3.358 `sdk.mjs` `sendQueuedNow`
+    pub async fn send_queued_now(&self, message_uuid: Option<&str>) -> Result<Option<crate::protocol::SendNow>> {
+        use crate::protocol::SendNow;
+        if !self.supports("interrupt_send_now_v1") {
+            return Err(unsupported("interrupt", "the CLI does not list interrupt_send_now_v1"));
+        }
+        let mut body = serde_json::json!({ "subtype": "interrupt", "send_now": true });
+        if let Some(uuid) = message_uuid {
+            body["message_uuid"] = uuid.into();
+        }
+        let reply = self.control(&body).await?;
+        Ok(reply.get("send_now").and_then(serde_json::Value::as_str).map(|v| match v {
+            "stopped" => SendNow::Stopped,
+            "delivering" => SendNow::Delivering,
+            "nothing_waiting" => SendNow::NothingWaiting,
+            other => SendNow::Other(other.into()),
+        }))
+    }
+
     /// Answer a peer message the CLI holds (`AgentEvent::PeerMessageHold`
     /// with `state` `Held`): deliver it to the model or drop it. `always`
     /// also makes a standing rule. A held message stays until decided or
@@ -1118,6 +1174,9 @@ impl Session {
     }
 
     /// Interrupt the running turn and cancel every queued prompt.
+    ///
+    /// A CLI without `interrupt_cancel_queued_v1` interrupts and keeps the
+    /// queue; this then fails with code `unsupported_capability`.
     /// Source: binary interrupt schema (`cancel_queued`)
     pub async fn interrupt_all(&self) -> Result<()> {
         // In its own task: the count fix-up must run even if the caller
@@ -1125,9 +1184,12 @@ impl Session {
         let session = self.clone();
         detached(async move {
             let reply = session.control(&serde_json::json!({ "subtype": "interrupt", "cancel_queued": true })).await?;
+            // Only a CLI that honoured `cancel_queued` answers with the list.
+            let Some(cancelled) = reply.get("cancelled").and_then(|c| c.as_array()) else {
+                return Err(unsupported("interrupt", "the turn was interrupted, but the CLI kept the queue"));
+            };
             // Cancelled prompts get no `result`.
-            let cancelled = reply.get("cancelled").and_then(|c| c.as_array()).into_iter().flatten();
-            for uuid in cancelled.filter_map(serde_json::Value::as_str) {
+            for uuid in cancelled.iter().filter_map(serde_json::Value::as_str) {
                 session.0.prompts.remove(uuid);
             }
             Ok(())
@@ -1590,6 +1652,25 @@ impl Session {
         self.control(&serde_json::json!({ "subtype": "list_permission_rules" })).await
     }
 
+    /// [`Session::permission_rules`] with a reply that is not stored with the
+    /// remote session's events, for a CLI that writes to one. The reply goes
+    /// only to the clients attached to the session's live event stream at that
+    /// moment: one sent while the stream is down is lost, so ask again. A local
+    /// `SessionOptions::record` records it like any other frame.
+    ///
+    /// Fails with code `unsupported_capability`, sending nothing, unless the
+    /// latest `system` init frame lists `permission_rules_live_reply_v1`: a CLI
+    /// that does not would store the reply. The answer to initialize is not
+    /// consulted, as it can be stale. Source: Agent SDK
+    /// `SDKControlListPermissionRulesRequest`
+    pub async fn permission_rules_live(&self) -> Result<serde_json::Value> {
+        let listed = lock(&self.0.fanout).capabilities.iter().any(|c| c == "permission_rules_live_reply_v1");
+        if !listed {
+            return Err(unsupported("list_permission_rules", "the CLI does not list permission_rules_live_reply_v1"));
+        }
+        self.control(&serde_json::json!({ "subtype": "list_permission_rules", "liveReply": true })).await
+    }
+
     /// The formatted session cost summary (`/usage` text).
     /// Source: binary `get_session_cost` schema
     pub async fn session_cost(&self) -> Result<serde_json::Value> {
@@ -1683,13 +1764,15 @@ impl Session {
     }
 
     /// Whether the CLI listed `capability` (e.g. `quick_reply_v1`) in its
-    /// answer to initialize. `false` before that answer.
+    /// answer to initialize or in the latest `system` init frame. Some are
+    /// listed only in the frame, which the first turn brings.
     #[must_use]
     pub fn supports(&self, capability: &str) -> bool {
         self.initialize_response()
             .and_then(|r| r.get("capabilities"))
             .and_then(serde_json::Value::as_array)
             .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(capability)))
+            || lock(&self.0.fanout).capabilities.iter().any(|c| c == capability)
     }
 
     /// Whether the CLI offers slash command `/<name>`; none does with
@@ -2097,6 +2180,15 @@ async fn read_settings_file(path: &str, cwd: Option<&std::path::Path>) -> Result
     Ok(serde_json::from_slice(&tokio::fs::read(path).await?)?)
 }
 
+/// A request the SDK refuses because the CLI cannot honour it.
+fn unsupported(subtype: &str, error: &str) -> SessionError {
+    SessionError::ControlError {
+        subtype: subtype.into(),
+        error: error.into(),
+        code: Some("unsupported_capability".into()),
+    }
+}
+
 fn with_subtype(mut body: serde_json::Value, subtype: &str) -> serde_json::Value {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("subtype".into(), subtype.into());
@@ -2224,7 +2316,9 @@ async fn read_loop(mut lines: LineReader, reader: Reader) {
                 }
                 if let InboundMessage::System(ref s) = other {
                     if s.subtype == "init" {
-                        lock(&fanout).code_mode_active = Some(s.code_mode_active());
+                        let mut state = lock(&fanout);
+                        state.code_mode_active = Some(s.code_mode_active());
+                        state.capabilities.clone_from(&s.capabilities);
                     }
                     let mut id = session_id.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if id.as_deref() != Some(s.session_id.as_str()) {
@@ -2478,5 +2572,31 @@ impl Responder {
             Some(Ok(()) | Err(SendError::Closed)) => {}
             Some(Err(e)) => tracing::warn!(error = %e, "failed to serialize control response"),
         }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod restore_init_tests {
+    use super::Fanout;
+
+    fn fanout(code_mode_active: Option<bool>, capabilities: &[&str]) -> Fanout {
+        Fanout {
+            code_mode_active,
+            capabilities: capabilities.iter().map(|c| (*c).into()).collect(),
+            subs: vec![],
+            observers: vec![],
+            ended: false,
+        }
+    }
+
+    #[test]
+    fn adopt_keeps_a_newer_init_frame() {
+        let mut read = fanout(Some(false), &["new"]);
+        read.restore_init(Some(true), vec!["old".into()]);
+        assert_eq!((read.code_mode_active, read.capabilities), (Some(false), vec!["new".to_string()]));
+
+        let mut unread = fanout(None, &[]);
+        unread.restore_init(Some(true), vec!["old".into()]);
+        assert_eq!((unread.code_mode_active, unread.capabilities), (Some(true), vec!["old".to_string()]));
     }
 }

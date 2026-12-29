@@ -101,6 +101,14 @@ impl Method for AccountLogout {
     const NAME: &'static str = "account/logout";
 }
 
+/// `account/organizationMessages/dismiss`
+pub struct AccountOrganizationMessagesDismiss;
+impl Method for AccountOrganizationMessagesDismiss {
+    type Params = super::types::DismissOrganizationMessageParams;
+    type Response = super::types::DismissOrganizationMessageResponse;
+    const NAME: &'static str = "account/organizationMessages/dismiss";
+}
+
 /// `account/rateLimitResetCredit/consume`
 pub struct AccountRateLimitResetCreditConsume;
 impl Method for AccountRateLimitResetCreditConsume {

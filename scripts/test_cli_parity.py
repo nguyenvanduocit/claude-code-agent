@@ -72,6 +72,13 @@ class SessionParity(unittest.TestCase):
                 self.assertEqual(list(parity["contract_gaps"](DECLARATIONS, rust)),
                                  ["initialize.response.settings_applied"])
 
+    def test_capabilities_join_both_lists(self):
+        lines = ['not json',
+                 '{"type":"control_response","response":{"response":{"capabilities":["b_v1"]}}}',
+                 '{"type":"system","subtype":"init","capabilities":["a_v1","b_v1"]}']
+        self.assertEqual(parity["capabilities_in"](lines), ["a_v1", "b_v1"])
+        self.assertIsNone(parity["capabilities_in"](lines[:2]))
+
 
 if __name__ == "__main__":
     unittest.main()

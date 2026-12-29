@@ -54,3 +54,43 @@ success.pending_elicitation_requests      for a client joining a running CLI; th
 error.pending_permission_requests         for a client joining a running CLI; the SDK starts its own
 error.pending_user_dialog_requests        for a client joining a running CLI; the SDK starts its own
 error.pending_elicitation_requests        for a client joining a running CLI; the SDK starts its own
+
+# Capabilities, baseline 2.1.358. The SDK sends the request or field; it does not check the capability.
+capability:ask_user_question_unanswered_v1           answers go back as the host wrote them
+capability:get_usage_detached_v1                     Session::get_usage
+capability:lifecycle_wakeup_source_v1                read as an optional field
+capability:mcp_call_check_permissions_v1             McpCall::check_permissions
+capability:mcp_call_result_not_for_model_v1          McpCall::result_not_for_model
+capability:mcp_call_soft_error_result_v1             McpCall::soft_error_result
+capability:mcp_read_resource_v1                      Session::mcp_read_resource
+capability:mcp_set_servers_starts_in_v1              mcp_set_servers is sent
+capability:reload_plugins_refuse_if_busy_v1          ReloadPlugins::refuse_if_busy
+capability:sdk_mcp_tools_list_changed                the host sends the notification
+capability:side_question_hooks_v1                    Session side questions
+capability:side_question_message_v1                  SideQuestion::message_uuid
+
+# Capabilities, baseline 2.1.358. The answer itself shows whether the CLI honoured the request.
+capability:interrupt_receipt_v1                      InterruptReceipt::still_queued is None without it
+capability:interrupt_cancel_queued_v1                interrupt_all fails without the `cancelled` list
+
+# Capabilities, baseline 2.1.358. Not wired, or only for a UI or remote session. Not assessed further.
+capability:ask_remote_control_permission_v1          Remote Control
+capability:comment_images_v1                         artifact comments
+capability:draft_activity_no_model_request_v1        composer activity
+capability:file_attachments_keep_existing_v1         file attachments
+capability:lifecycle_idle_v1                         meaning not established
+capability:mcp_tool_ui_meta_v1                       MCP Apps UI
+capability:notification_turn_card_host_v1            UI card
+capability:quick_reply_held_v1                       meaning not established
+capability:request_marker_lists_v1                   meaning not established; no public type or client use found
+capability:rewind_if_unanswered_v1                   rewind option the SDK does not expose
+capability:rewind_refuse_if_open_elsewhere_v1        rewind option the SDK does not expose
+capability:rewind_replaces_restart_v1                rewind option the SDK does not expose
+capability:rewind_replaces_restart_v2                rewind option the SDK does not expose
+capability:sdk_mcp_manifests                         start-up optimisation the SDK does not use
+capability:ui_pane_widget_v1                         UI panes
+capability:ui_surface_v1                             UI surfaces
+capability:voice_call_talk_line_v1                   voice
+capability:voice_call_talk_line_v1:next              voice
+capability:withdrawn_files_note_v2                   meaning not established
+capability:withdrawn_tools_v1                        meaning not established

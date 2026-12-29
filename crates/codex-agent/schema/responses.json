@@ -10,6 +10,7 @@
     "account/login/cancel": "CancelLoginAccountResponse",
     "account/login/start": "LoginAccountResponse",
     "account/logout": "LogoutAccountResponse",
+    "account/organizationMessages/dismiss": "DismissOrganizationMessageResponse",
     "account/rateLimitResetCredit/consume": "ConsumeAccountRateLimitResetCreditResponse",
     "account/rateLimits/read": "GetAccountRateLimitsResponse",
     "account/read": "GetAccountResponse",

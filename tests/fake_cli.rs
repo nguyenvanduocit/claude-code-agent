@@ -59,6 +59,7 @@ fn main() {
         Ok("held_cli") => held_cli(),
         Ok("append_cli") => append_cli(),
         Ok("supersedes_cli") => supersedes_cli(),
+        Ok("live_rules_cli") => live_rules_cli(),
         Ok("sleeper") => std::thread::sleep(Duration::from_secs(600)),
         Ok("idle_cli") => {
             handshake();
@@ -92,6 +93,7 @@ fn main() {
             rt.block_on(close_ends_process_tree("cli"));
             rt.block_on(close_ends_process_tree("eof_cli"));
             rt.block_on(detach_then_adopt_keeps_the_cli());
+            rt.block_on(permission_rules_live_follows_the_init_frame());
             #[cfg(feature = "multi-account")]
             rt.block_on(account_switching());
             #[cfg(feature = "runtime")]
@@ -230,6 +232,59 @@ fn held_cli() {
     std::thread::sleep(Duration::from_millis(1000));
 }
 
+/// List `permission_rules_live_reply_v1` only in the `system` init frame of a
+/// turn, and write every permission rules request to `PID_FILE`, one per line.
+fn live_rules_cli() {
+    handshake();
+    let mut file = std::fs::File::create(std::env::var(PID_FILE).unwrap()).unwrap();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if msg["type"] == "user" {
+            emit(&serde_json::json!({ "type": "system", "subtype": "init", "session_id": "s",
+                "capabilities": ["permission_rules_live_reply_v1"] }));
+            emit(&serde_json::json!({ "type": "result", "subtype": "success", "is_error": false,
+                "user_message_uuids": [msg["uuid"]] }));
+        }
+        if msg["request"]["subtype"] == "list_permission_rules" {
+            writeln!(file, "{}", msg["request"]).unwrap();
+        }
+        answer(&line);
+    }
+}
+
+/// `liveReply` goes out only once the CLI has listed the capability, which a
+/// detach and adopt keeps.
+async fn permission_rules_live_follows_the_init_frame() {
+    let file = pid_file("live_rules_cli");
+    let env = [(PID_FILE, file.display().to_string())];
+    let session = Session::spawn(opts("live_rules_cli", &env), Initialize::default()).await.expect("spawn");
+    assert!(!session.supports("permission_rules_live_reply_v1"));
+    assert!(session.permission_rules_live().await.is_err());
+
+    let mut frames = session.subscribe();
+    session.send_prompt(&claude_code_agent::protocol::UserMessage::text("go")).await.expect("send");
+    let turn = async { while !matches!(&*frames.recv().await.expect("frame"), InboundMessage::Result(_)) {} };
+    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("the turn ends");
+    session.permission_rules_live().await.expect("live rules");
+
+    let (detached, pipes) = session.detach().await.expect("detach");
+    let adopted = Session::adopt(detached, pipes, opts("live_rules_cli", &env)).await.expect("adopt");
+    assert!(adopted.supports("permission_rules_live_reply_v1"), "the capability was lost");
+    adopted.permission_rules().await.expect("stored rules");
+
+    // The refused call sent nothing.
+    let sent: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .expect("requests")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json"))
+        .collect();
+    assert_eq!(sent, [
+        serde_json::json!({ "subtype": "list_permission_rules", "liveReply": true }),
+        serde_json::json!({ "subtype": "list_permission_rules" }),
+    ]);
+    adopted.close().await;
+}
+
 /// Write every frame after the handshake to `PID_FILE`, one per line. End a
 /// context-only user message with an empty `result`, as the CLI does; leave
 /// a prompt that starts a turn unanswered.
@@ -336,7 +391,7 @@ async fn detach_then_adopt_keeps_the_cli() {
     let mut keys: Vec<&str> = json.as_object().expect("object").keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, [
-        "cli_version", "code_mode_active", "dynamic_grants", "initialize_response", "model",
+        "capabilities", "cli_version", "code_mode_active", "dynamic_grants", "initialize_response", "model",
         "next_request_id", "pid", "prompts", "retire", "session_id", "stdout",
     ]);
     let detached = serde_json::from_value(json).expect("deserialize");

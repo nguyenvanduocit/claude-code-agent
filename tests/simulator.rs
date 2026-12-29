@@ -384,3 +384,102 @@ async fn binary_replaces_the_cli() {
     assert_eq!(report.prompts.len(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn live_permission_rules_require_current_worker_support() {
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::new().emit(json!({
+                "type": "system", "subtype": "init", "session_id": "$session_id",
+                "capabilities": ["permission_rules_live_reply_v1"]
+            })))
+            .turn(Turn::reply("next"))
+            .control("list_permission_rules", json!({"withheld": true})),
+    );
+    let session = connect(&sim, SessionOptions::default()).await;
+    let agent = Agent::new(session.clone());
+    assert!(session.permission_rules_live().await.is_err());
+    assert_eq!(turn(&agent, "first").await.1, Ok(()));
+    assert_eq!(session.permission_rules_live().await.expect("live"), json!({"withheld": true}));
+    assert_eq!(turn(&agent, "second").await.1, Ok(()));
+    assert!(session.permission_rules_live().await.is_err());
+    assert_eq!(sim.report().requests.iter().filter(|r| *r == "list_permission_rules").count(), 1);
+    session.close().await;
+}
+
+/// A scripted CLI whose first turn lists `capabilities` in its init frame.
+fn queue_script(capabilities: &[&str]) -> Script {
+    let init = json!({ "type": "system", "subtype": "init", "session_id": "sim-session", "capabilities": capabilities });
+    Script::new().turn(Turn::new().emit(init).text("ok").result(json!({})))
+}
+
+fn code_of(error: claude_code_agent::SessionError) -> Option<String> {
+    match error {
+        claude_code_agent::SessionError::ControlError { code, .. } => code,
+        other => panic!("not a control error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn capability_in_the_initialize_answer_alone_does_not_send_live_requests() {
+    let mut script = queue_script(&[]);
+    script.initialize = json!({ "capabilities": ["permission_rules_live_reply_v1"] });
+    let sim = Simulator::new(script);
+    let session = connect(&sim, SessionOptions::default()).await;
+    assert!(session.supports("permission_rules_live_reply_v1"));
+    let error = session.permission_rules_live().await.expect_err("no init frame yet");
+    assert_eq!(code_of(error).as_deref(), Some("unsupported_capability"));
+    session.close().await;
+    assert!(!sim.report().requests.iter().any(|r| r == "list_permission_rules"));
+}
+
+#[tokio::test]
+async fn send_queued_now_is_refused_without_the_capability() {
+    let sim = Simulator::new(queue_script(&["interrupt_receipt_v1"]));
+    let session = connect(&sim, SessionOptions::default()).await;
+    let agent = Agent::new(session.clone());
+    assert_eq!(turn(&agent, "go").await.1, Ok(()));
+    let error = session.send_queued_now(None).await.expect_err("a plain interrupt would go out");
+    assert_eq!(code_of(error).as_deref(), Some("unsupported_capability"));
+    session.close().await;
+    assert!(!sim.report().requests.iter().any(|r| r == "interrupt"));
+}
+
+#[tokio::test]
+async fn interrupt_answers_are_read() {
+    use claude_code_agent::{InterruptReceipt, SendNow};
+    let reply = json!({ "still_queued": ["b"], "put_back": ["b"], "send_now": "stopped", "cancelled": [] });
+    let sim = Simulator::new(queue_script(&["interrupt_send_now_v1"]).control("interrupt", reply));
+    let session = connect(&sim, SessionOptions::default()).await;
+    let agent = Agent::new(session.clone());
+    assert_eq!(turn(&agent, "go").await.1, Ok(()));
+    let receipt = session.interrupt_with_receipt().await.expect("receipt");
+    assert_eq!(receipt, InterruptReceipt { still_queued: Some(vec!["b".into()]), put_back: vec!["b".into()] });
+    assert_eq!(session.send_queued_now(Some("b")).await.expect("send now"), Some(SendNow::Stopped));
+    session.interrupt_all().await.expect("the CLI cancelled the queue");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_all_reports_a_kept_queue() {
+    let sim = Simulator::new(queue_script(&[]).control("interrupt", json!({})));
+    let session = connect(&sim, SessionOptions::default()).await;
+    assert_eq!(session.interrupt_with_receipt().await.expect("receipt").still_queued, None);
+    let error = session.interrupt_all().await.expect_err("nothing was cancelled");
+    assert_eq!(code_of(error).as_deref(), Some("unsupported_capability"));
+    session.close().await;
+}
+
+#[test]
+fn requeue_window_and_lifecycle_frames() {
+    use claude_code_agent::protocol::UserMessage;
+    use claude_code_agent::{CommandLifecycle, CommandState};
+    let plain = serde_json::to_value(UserMessage::text("a")).expect("json");
+    assert!(plain.get("requeue_if_interrupted_within_ms").is_none());
+    let kept = UserMessage::text("a").requeue_if_interrupted(Duration::from_secs(5));
+    assert_eq!(serde_json::to_value(kept).expect("json")["requeue_if_interrupted_within_ms"], 5000);
+    let frame = json!({ "type": "command_lifecycle", "command_uuid": "u", "state": "started" });
+    let read = CommandLifecycle::from_frame(&frame).expect("lifecycle");
+    assert_eq!((read.command_uuid.as_str(), read.state), ("u", CommandState::Started));
+    assert_eq!(CommandLifecycle::from_frame(&json!({ "type": "system" })), None);
+}

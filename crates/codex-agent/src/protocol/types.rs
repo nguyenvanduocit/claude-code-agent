@@ -6495,6 +6495,13 @@ pub struct ConfigReadParams {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub cwd: crate::wire::Nullable<String>,
+    #[doc = "Return an empty `origins` map when only the configuration values are needed."]
+    #[serde(
+        rename = "excludeOrigins",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub exclude_origins: crate::wire::Nullable<bool>,
     #[serde(rename = "includeLayers", skip_serializing_if = "Option::is_none")]
     pub include_layers: Option<bool>,
 }
@@ -7844,6 +7851,36 @@ impl crate::wire::OpenUnion for DesktopOnboardingEntrypoint {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
+pub struct DismissOrganizationMessageParams {
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+    #[serde(rename = "scopeId")]
+    pub scope_id: String,
+}
+
+impl DismissOrganizationMessageParams {
+    /// With the required fields set and the rest left out.
+    pub fn new(message_id: String, scope_id: String) -> Self {
+        Self {
+            message_id,
+            scope_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub struct DismissOrganizationMessageResponse {}
+
+impl DismissOrganizationMessageResponse {
+    /// With the required fields set and the rest left out.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DynamicToolCallContentItems {
     #[serde(rename = "contentItems")]
     pub content_items: Vec<DynamicToolCallOutputContentItem>,
@@ -8729,6 +8766,13 @@ impl ExperimentalFeatureEnablementSetResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub struct ExperimentalFeatureListParams {
+    #[doc = "Return this page in `states` instead of `data`, keeping any display text."]
+    #[serde(
+        rename = "compact",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub compact: crate::wire::Nullable<bool>,
     #[doc = "Opaque pagination cursor returned by a previous call."]
     #[serde(
         rename = "cursor",
@@ -8743,6 +8787,13 @@ pub struct ExperimentalFeatureListParams {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub limit: crate::wire::Nullable<u32>,
+    #[doc = "Restrict the catalog to these names before pagination. Unknown names are ignored."]
+    #[serde(
+        rename = "names",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub names: crate::wire::Nullable<Vec<String>>,
     #[doc = "Optional loaded thread id. Pass this when showing feature state for an existing thread so enablement is computed from that thread's refreshed config, including project-local config for the thread's cwd."]
     #[serde(
         rename = "threadId",
@@ -8762,6 +8813,7 @@ impl ExperimentalFeatureListParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ExperimentalFeatureListResponse {
+    #[doc = "Full feature records, empty in compact mode."]
     #[serde(rename = "data")]
     pub data: Vec<ExperimentalFeature>,
     #[doc = "Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return."]
@@ -8771,6 +8823,9 @@ pub struct ExperimentalFeatureListResponse {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub next_cursor: crate::wire::Nullable<String>,
+    #[doc = "Compact rows in catalog order. Omitted for a regular or empty page."]
+    #[serde(rename = "states", skip_serializing_if = "Option::is_none")]
+    pub states: Option<Vec<ExperimentalFeatureState>>,
 }
 
 impl ExperimentalFeatureListResponse {
@@ -8779,6 +8834,7 @@ impl ExperimentalFeatureListResponse {
         Self {
             data,
             next_cursor: Default::default(),
+            states: Default::default(),
         }
     }
 }
@@ -8825,6 +8881,51 @@ impl<'de> Deserialize<'de> for ExperimentalFeatureStage {
 }
 
 impl crate::wire::OpenUnion for ExperimentalFeatureStage {
+    fn unknown(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Unknown(raw) => Some(raw),
+            _ => None,
+        }
+    }
+}
+
+#[doc = "`[name, stage, enabled, defaultEnabled]` when all display fields are null, otherwise the complete feature record."]
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ExperimentalFeatureState {
+    Other0(Vec<serde_json::Value>),
+    ExperimentalFeature(ExperimentalFeature),
+    /// A shape this version does not know.
+    Unknown(serde_json::Value),
+}
+
+impl Serialize for ExperimentalFeatureState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Other0(v) => v.serialize(s),
+            Self::ExperimentalFeature(v) => v.serialize(s),
+            Self::Unknown(raw) => raw.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExperimentalFeatureState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(d)?;
+        if let Ok(v) = serde_json::from_value::<Vec<serde_json::Value>>(raw.clone()) {
+            return Ok(Self::Other0(v));
+        }
+        if let Ok(v) = serde_json::from_value::<ExperimentalFeature>(raw.clone())
+            && crate::wire::OpenUnion::unknown(&v.stage).is_none()
+        {
+            return Ok(Self::ExperimentalFeature(v));
+        }
+        crate::wire::unrecognized("ExperimentalFeatureState");
+        Ok(Self::Unknown(raw))
+    }
+}
+
+impl crate::wire::OpenUnion for ExperimentalFeatureState {
     fn unknown(&self) -> Option<&serde_json::Value> {
         match self {
             Self::Unknown(raw) => Some(raw),
@@ -9520,6 +9621,26 @@ impl crate::wire::OpenUnion for ExternalAgentImportedConnectorSource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FeedbackModelRequestShare {
+    #[serde(rename = "chatgptAccountId")]
+    pub chatgpt_account_id: String,
+    #[doc = "The user and workspace from account/read when the customer opened feedback."]
+    #[serde(rename = "userId")]
+    pub user_id: String,
+}
+
+impl FeedbackModelRequestShare {
+    /// With the required fields set and the rest left out.
+    pub fn new(chatgpt_account_id: String, user_id: String) -> Self {
+        Self {
+            chatgpt_account_id,
+            user_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub struct FeedbackRequirements {
@@ -9629,6 +9750,13 @@ pub struct FeedbackUploadParams {
     pub extra_log_files: crate::wire::Nullable<Vec<String>>,
     #[serde(rename = "includeLogs", skip_serializing_if = "Option::is_none")]
     pub include_logs: Option<bool>,
+    #[doc = "Direct CLI /feedback submission requesting access to available model requests and responses through tags.turn_id in threadId. Sharing is best effort and requires includeLogs to be true and the thread to be loaded. tags.turn_id must be the UUID of a turn that is running or in the available recent history."]
+    #[serde(
+        rename = "modelRequestShare",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub model_request_share: crate::wire::Nullable<FeedbackModelRequestShare>,
     #[serde(
         rename = "reason",
         default,
@@ -9656,6 +9784,7 @@ impl FeedbackUploadParams {
             classification,
             extra_log_files: Default::default(),
             include_logs: Default::default(),
+            model_request_share: Default::default(),
             reason: Default::default(),
             tags: Default::default(),
             thread_id: Default::default(),
@@ -11070,6 +11199,51 @@ impl FunctionCallOutputContentItemInputText {
     }
 }
 
+#[doc = "How the sender classifies a tool output for display. This grants no authority."]
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum FunctionCallOutputKind {
+    ToolResult,
+    Delegation,
+    Automation,
+    /// A shape this version does not know.
+    Unknown(serde_json::Value),
+}
+
+impl Serialize for FunctionCallOutputKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::ToolResult => s.serialize_str("toolResult"),
+            Self::Delegation => s.serialize_str("delegation"),
+            Self::Automation => s.serialize_str("automation"),
+            Self::Unknown(raw) => raw.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionCallOutputKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(d)?;
+        match raw.as_str() {
+            Some("toolResult") => return Ok(Self::ToolResult),
+            Some("delegation") => return Ok(Self::Delegation),
+            Some("automation") => return Ok(Self::Automation),
+            _ => {}
+        }
+        crate::wire::unrecognized("FunctionCallOutputKind");
+        Ok(Self::Unknown(raw))
+    }
+}
+
+impl crate::wire::OpenUnion for FunctionCallOutputKind {
+    fn unknown(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Unknown(raw) => Some(raw),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FuzzyFileSearchMatchType {
@@ -11714,6 +11888,29 @@ impl GatewayOAuthTargetConfigServer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GatewayOrganizationMessageState {
+    #[serde(
+        rename = "dismissedMessageId",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub dismissed_message_id: crate::wire::Nullable<String>,
+    #[serde(rename = "scopeId")]
+    pub scope_id: String,
+}
+
+impl GatewayOrganizationMessageState {
+    /// With the required fields set and the rest left out.
+    pub fn new(scope_id: String) -> Self {
+        Self {
+            dismissed_message_id: Default::default(),
+            scope_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum GcpProviderId {
@@ -12012,6 +12209,13 @@ pub struct GetWorkspaceMessagesResponse {
     #[doc = "Whether the workspace-message backend route is available for this client."]
     #[serde(rename = "featureEnabled")]
     pub feature_enabled: bool,
+    #[doc = "Present only for enrolled gateway delivery; dismissal is local to CODEX_HOME."]
+    #[serde(
+        rename = "gateway",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub gateway: crate::wire::Nullable<GatewayOrganizationMessageState>,
     #[doc = "Active workspace messages returned by the backend."]
     #[serde(rename = "messages")]
     pub messages: Vec<WorkspaceMessage>,
@@ -12022,6 +12226,7 @@ impl GetWorkspaceMessagesResponse {
     pub fn new(feature_enabled: bool, messages: Vec<WorkspaceMessage>) -> Self {
         Self {
             feature_enabled,
+            gateway: Default::default(),
             messages,
         }
     }
@@ -18171,6 +18376,35 @@ impl crate::wire::OpenUnion for MergeStrategy {
     }
 }
 
+#[doc = "Environment selected for resolving file links when an assistant message was written. These paths describe the originating computer and confer no access to its files."]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MessageFileEnvironment {
+    #[doc = "Working directory of the originating step, used to resolve relative links. Earlier messages may contain only workspace roots."]
+    #[serde(
+        rename = "cwd",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub cwd: crate::wire::Nullable<LegacyAppPathString>,
+    #[serde(rename = "environmentId")]
+    pub environment_id: String,
+    #[doc = "Absolute workspace roots in the originating computer's native path format."]
+    #[serde(rename = "workspaceRoots")]
+    pub workspace_roots: Vec<LegacyAppPathString>,
+}
+
+impl MessageFileEnvironment {
+    /// With the required fields set and the rest left out.
+    pub fn new(environment_id: String, workspace_roots: Vec<LegacyAppPathString>) -> Self {
+        Self {
+            cwd: Default::default(),
+            environment_id,
+            workspace_roots,
+        }
+    }
+}
+
 #[doc = "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models."]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -19901,6 +20135,12 @@ pub struct OtelRequirements {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub metrics_exporter: crate::wire::Nullable<OtelExporter>,
+    #[serde(
+        rename = "resource_attributes",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub resource_attributes: crate::wire::Nullable<std::collections::BTreeMap<String, String>>,
     #[serde(
         rename = "span_attributes",
         default,
@@ -29063,7 +29303,7 @@ pub struct Thread {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub daybreak_enabled: crate::wire::Nullable<bool>,
-    #[doc = "Whether the live thread joined the Daybreak propagation experiment at startup. Null when only stored metadata is available. Older servers can omit this field."]
+    #[doc = "For older clients, whether Daybreak propagation was enabled at session startup. Null when only stored metadata is available. Older servers can omit this field."]
     #[serde(
         rename = "daybreakProgramPropagationEnrolled",
         default,
@@ -31290,6 +31530,13 @@ pub struct ThreadItemAgentMessage {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub delivery: crate::wire::Nullable<AgentMessageDelivery>,
+    #[doc = "File location captured with this message. Older history may lack this information."]
+    #[serde(
+        rename = "fileEnvironment",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub file_environment: crate::wire::Nullable<MessageFileEnvironment>,
     #[serde(rename = "id")]
     pub id: String,
     #[serde(
@@ -31333,6 +31580,7 @@ impl ThreadItemAgentMessage {
         Self {
             completed_at_ms: Default::default(),
             delivery: Default::default(),
+            file_environment: Default::default(),
             id,
             memory_citation: Default::default(),
             moderation: Default::default(),
@@ -31759,6 +32007,16 @@ pub struct ThreadItemFunctionCallOutput {
     pub completed_at_ms: crate::wire::Nullable<i64>,
     #[serde(rename = "id")]
     pub id: String,
+    #[doc = "A delivery to an active turn can be a prompt, but cannot open its summary."]
+    #[serde(rename = "isSteer", skip_serializing_if = "Option::is_none")]
+    pub is_steer: Option<bool>,
+    #[doc = "Sender-provided classification. Absent or null for unclassified outputs."]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub kind: crate::wire::Nullable<FunctionCallOutputKind>,
     #[serde(rename = "name")]
     pub name: String,
     #[serde(
@@ -31784,6 +32042,8 @@ impl ThreadItemFunctionCallOutput {
         Self {
             completed_at_ms: Default::default(),
             id,
+            is_steer: Default::default(),
+            kind: Default::default(),
             name,
             namespace: Default::default(),
             output,
@@ -37552,7 +37812,7 @@ pub struct ThreadStartParams {
         skip_serializing_if = "crate::wire::Nullable::is_absent"
     )]
     pub daybreak_enabled: crate::wire::Nullable<bool>,
-    #[doc = "False opts this new root out of Daybreak propagation unless managed policy requires it. Omitted, null, or true uses the configured enrollment rule."]
+    #[doc = "Ignored for compatibility with older clients. The configured propagation setting applies."]
     #[serde(
         rename = "daybreakProgramPropagationEnrolled",
         default,
@@ -41377,6 +41637,13 @@ impl TurnSteerResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TurnToolOutput {
+    #[doc = "Delegation and automation prompts require string output. Only an opening prompt can appear in a turn summary. Omit or pass null for legacy detection."]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "crate::wire::Nullable::is_absent"
+    )]
+    pub kind: crate::wire::Nullable<FunctionCallOutputKind>,
     #[serde(rename = "name")]
     pub name: String,
     #[serde(
@@ -41396,6 +41663,7 @@ impl TurnToolOutput {
     /// With the required fields set and the rest left out.
     pub fn new(name: String, output: FunctionCallOutputBody) -> Self {
         Self {
+            kind: Default::default(),
             name,
             namespace: Default::default(),
             output,

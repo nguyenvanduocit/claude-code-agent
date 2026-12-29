@@ -155,6 +155,8 @@ pub use pool::{Checkout, PoolConfig, PooledSession, SessionPool};
 #[cfg(feature = "proxy")]
 pub use proxy::Proxy;
 pub use protocol::{
+    // Interrupts and the prompt queue
+    CommandLifecycle, CommandState, InterruptReceipt, SendNow,
     // Core messages
     Initialize, UserMessage, ContentBlock, PastedContent, Priority, ToolCall,
     // Side questions and quick replies

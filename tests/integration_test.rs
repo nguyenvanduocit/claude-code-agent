@@ -746,3 +746,125 @@ async fn durable_session_resumes_the_conversation() -> anyhow::Result<()> {
     std::fs::remove_dir_all(dir)?;
     check?
 }
+
+/// The queue controls against the installed CLI and a loopback model, without
+/// an account: a prompt folded into a running turn survives its interrupt,
+/// send-now stops the turn for the waiting prompt, and interrupt-all empties
+/// the queue.
+#[tokio::test]
+#[ignore = "requires Claude Code, uses a loopback fixture"]
+async fn native_queue_controls() -> anyhow::Result<()> {
+    use claude_code_agent::protocol::{Priority, UserMessage};
+    use claude_code_agent::{CommandLifecycle, CommandState, SendNow};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Duration, sleep, timeout};
+
+    /// `RUNTOOL` calls a 4 s shell command; `WAIT` answers after 20 s.
+    async fn model(mut socket: TcpStream) -> anyhow::Result<()> {
+        let mut reader = BufReader::new(&mut socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers).await? > 0 {}
+        let size = headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+        }).unwrap_or(0);
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).await?;
+        let messages = serde_json::from_slice::<Value>(&body).map(|r| r["messages"].to_string()).unwrap_or_default();
+        let tool = messages.contains("RUNTOOL") && !messages.contains("tool_result");
+        if messages.contains("WAIT") && !tool {
+            sleep(Duration::from_secs(20)).await;
+        }
+        let (block, delta, stop) = if tool {
+            (json!({"type":"tool_use","id":"toolu_queue","name":"Bash","input":{}}),
+             json!({"type":"input_json_delta","partial_json":r#"{"command":"sleep 4"}"#}), "tool_use")
+        } else {
+            (json!({"type":"text","text":""}), json!({"type":"text_delta","text":"ok"}), "end_turn")
+        };
+        let events = [
+            json!({"type":"message_start","message":{"id":"msg_queue","type":"message","role":"assistant",
+                "model":"claude-haiku-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ];
+        let data: String = events.iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or_default()))
+            .collect();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+        socket.write_all(format!("{head}{data}").as_bytes()).await?;
+        Ok(())
+    }
+
+    let dir = std::env::temp_dir().join(format!("sdk-queue-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(model(socket));
+        }
+    });
+    let opts = || anyhow::Ok(SessionOptions {
+        cwd: Some(dir.clone()), model: Some("haiku".into()), setting_sources: Some(vec![]),
+        clear_env: true, strict_mcp_config: true, persist_session: false,
+        allowed_tools: vec!["Bash".into()],
+        env: vec![
+            ("PATH".into(), std::env::var("PATH")?),
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned()),
+            ("ANTHROPIC_API_KEY".into(), "local-fixture".into()),
+            ("ANTHROPIC_BASE_URL".into(), url.clone()),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+        ], ..Default::default()
+    });
+
+    let check = timeout(Duration::from_secs(60), async {
+        // Folded into the running turn, then interrupted inside the window.
+        let session = Session::spawn(opts()?, Initialize::default()).await?;
+        session.send_prompt(&UserMessage::text("RUNTOOL")).await?;
+        sleep(Duration::from_secs(1)).await;
+        let second = UserMessage::text("WAIT").with_priority(Priority::Next)
+            .requeue_if_interrupted(Duration::from_secs(60));
+        let mut frames = session.subscribe();
+        session.send_prompt(&second).await?;
+        loop {
+            let frame = frames.recv().await.ok_or_else(|| anyhow::anyhow!("ended"))?;
+            let InboundMessage::Other(frame) = &*frame else { continue };
+            let life = CommandLifecycle::from_frame(frame);
+            if life.is_some_and(|l| l.command_uuid == second.uuid && l.state == CommandState::Started) {
+                break;
+            }
+        }
+        sleep(Duration::from_secs(1)).await;
+        let receipt = session.interrupt_with_receipt().await?;
+        assert_eq!(
+            receipt.put_back,
+            std::slice::from_ref(&second.uuid),
+            "{receipt:?}"
+        );
+        assert_eq!(receipt.still_queued, Some(vec![second.uuid.clone()]));
+        session.interrupt_all().await?;
+        session.close().await;
+
+        // A waiting prompt sent now stops the turn for it; with nothing
+        // waiting nothing happens.
+        let session = Session::spawn(opts()?, Initialize::default()).await?;
+        session.send_prompt(&UserMessage::text("WAIT first")).await?;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(session.send_queued_now(None).await?, Some(SendNow::NothingWaiting));
+        let waiting = UserMessage::text("WAIT second").with_priority(Priority::Later);
+        session.send_prompt(&waiting).await?;
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(session.send_queued_now(Some(&waiting.uuid)).await?, Some(SendNow::Stopped));
+        session.interrupt_all().await?;
+        session.close().await;
+        anyhow::Ok(())
+    }).await;
+    std::fs::remove_dir_all(dir)?;
+    check?
+}

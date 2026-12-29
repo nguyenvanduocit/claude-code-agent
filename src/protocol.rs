@@ -292,6 +292,84 @@ pub enum Priority {
     Later,
 }
 
+/// The CLI's answer to an interrupt, from
+/// [`Session::interrupt_with_receipt`](crate::Session::interrupt_with_receipt).
+/// Source: Agent SDK `SDKControlInterruptResponse`; `put_back` from the binary
+/// schema, checked live on 2.1.358
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct InterruptReceipt {
+    /// Uuids of queued prompts that survive and will run. `None` from a CLI
+    /// that sends no receipt (no `interrupt_receipt_v1`), which says nothing
+    /// about the queue. It can name prompts the host did not send.
+    #[serde(default)]
+    pub still_queued: Option<Vec<String>>,
+    /// Those of `still_queued` that had been taken into the interrupted turn
+    /// and are queued again (`UserMessage::requeue_if_interrupted_within_ms`).
+    #[serde(default)]
+    pub put_back: Vec<String>,
+}
+
+/// What [`Session::send_queued_now`](crate::Session::send_queued_now) did.
+/// Source: Agent SDK 0.3.358 `sdk.mjs` `sendQueuedNow`; meanings from the
+/// binary schema
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendNow {
+    /// The running turn was aborted for what waits; its result follows.
+    Stopped,
+    /// A message waits and no turn was stopped: it runs when its place
+    /// comes, or the CLI is still making room for it.
+    Delivering,
+    /// No such message was waiting; nothing was done.
+    NothingWaiting,
+    /// A value this crate does not know.
+    Other(String),
+}
+
+/// A `command_lifecycle` frame: where the prompt `command_uuid` stands. A CLI
+/// that sends them lists `msg_lifecycle_v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLifecycle {
+    /// The `uuid` of the prompt.
+    pub command_uuid: String,
+    /// Its new state.
+    pub state: CommandState,
+}
+
+/// State of a [`CommandLifecycle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandState {
+    /// Waiting. Sent again when an interrupt puts the prompt back.
+    Queued,
+    /// A turn took it in.
+    Started,
+    /// Its turn ended.
+    Completed,
+    /// Dropped: it will not run.
+    Cancelled,
+    /// A value this crate does not know.
+    Other(String),
+}
+
+impl CommandLifecycle {
+    /// Read a frame kept verbatim (`InboundMessage::Other`); `None` for any
+    /// other frame.
+    #[must_use]
+    pub fn from_frame(frame: &serde_json::Value) -> Option<Self> {
+        let field = |k: &str| frame.get(k).and_then(serde_json::Value::as_str);
+        if field("type") != Some("command_lifecycle") {
+            return None;
+        }
+        let state = match field("state")? {
+            "queued" => CommandState::Queued,
+            "started" => CommandState::Started,
+            "completed" => CommandState::Completed,
+            "cancelled" => CommandState::Cancelled,
+            other => CommandState::Other(other.into()),
+        };
+        Some(Self { command_uuid: field("command_uuid")?.into(), state })
+    }
+}
+
 /// One pasted entry on a user prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -345,6 +423,15 @@ pub struct UserMessage {
     /// 19.39161.1 sends it with `priority: next`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_reply: Option<bool>,
+    /// For a message that a running turn takes in ([`Priority::Next`]): if
+    /// that turn is interrupted within this many milliseconds of taking it in,
+    /// the CLI puts it back in the queue and runs it in a turn of its own
+    /// ([`InterruptReceipt::put_back`]). Without this the message is cancelled
+    /// with the turn and never answered. One interrupt puts back at most one.
+    /// A CLI without `interrupt_requeue_taken_v1` ignores it.
+    /// Source: binary user-message field, checked live on 2.1.358
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requeue_if_interrupted_within_ms: Option<u64>,
 }
 
 impl UserMessage {
@@ -368,6 +455,7 @@ impl UserMessage {
             pasted_content: vec![],
             inline_pastes: vec![],
             quick_reply: None,
+            requeue_if_interrupted_within_ms: None,
         }
     }
 
@@ -398,6 +486,14 @@ impl UserMessage {
     #[must_use]
     pub fn context_only(mut self) -> Self {
         self.should_query = Some(false);
+        self
+    }
+
+    /// Keep the message if the turn that takes it in is interrupted within
+    /// `window`; see `requeue_if_interrupted_within_ms`.
+    #[must_use]
+    pub fn requeue_if_interrupted(mut self, window: std::time::Duration) -> Self {
+        self.requeue_if_interrupted_within_ms = Some(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
         self
     }
 
