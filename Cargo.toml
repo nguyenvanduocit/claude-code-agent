@@ -1,6 +1,6 @@
 [package]
 name = "claude-code-agent"
-version = "0.18.0"
+version = "0.19.0"
 rust-version = "1.88"
 edition = "2024"
 description = "Rust SDK for supervising Claude Code sessions, subagents and process trees, with typed hooks, per-process telemetry and deterministic replay"
@@ -26,6 +26,7 @@ dashboard = ["runtime", "dep:axum", "tokio/net"]
 multi-account = ["dep:chrono"]
 tui = ["dep:ratatui", "dep:crossterm"]
 macros  = ["dep:claude-code-agent-macros"]
+dictation = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:rustls-native-certs"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
@@ -34,6 +35,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 ratatui = { version = "0.30", optional = true }
 crossterm = { version = "0.29", optional = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 tokio        = { version = "1", features = ["rt", "process", "io-util", "sync", "time", "fs", "macros", "net"] }
 serde        = { version = "1", features = ["derive"] }
@@ -71,6 +76,14 @@ harness = false
 [[test]]
 name = "peer_messages"
 harness = false
+
+[[test]]
+name = "dictation"
+required-features = ["dictation"]
+
+[[example]]
+name = "dictation"
+required-features = ["dictation"]
 
 [[example]]
 name = "multi_account"

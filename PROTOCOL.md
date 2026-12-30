@@ -103,6 +103,33 @@ The simulator checks these on what the host writes. The rule names appear in its
 
 `request-answered` also fires when a host shuts down in the middle of a turn, which can be deliberate. Read it as a note that the CLI was left waiting.
 
+## Dictation
+
+Dictation is **not part of the stream-JSON protocol**. The CLI answers a host's `/voice` with "/voice isn't available in this environment." and lists no capability or control request for it (2.1.358). The SDK's `dictation` feature talks to the service the CLI uses. That service is private and unsupported: Anthropic does not document it and can change it at any time. This section was read from Claude Code and Claude Desktop and checked against the live service on 2026-12-30.
+
+```
+GET wss://api.anthropic.com/api/ws/speech_to_text/voice_stream
+    ?encoding=linear16&sample_rate=16000&channels=1&language=vi&forward_interims=typed
+Authorization: Bearer <claude.ai OAuth access token>
+```
+
+A token the service does not accept gets HTTP 401 with the API's usual error JSON.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| to service | binary | Signed 16-bit little-endian PCM, no WAV header. Sending faster than real time works |
+| to service | `{"type":"KeepAlive"}` | Sent by the SDK after 5 seconds without audio. A 25 second pause was survived this way |
+| to service | `{"type":"CloseStream"}` | No more audio; the service returns the remaining text |
+| from service | `{"type":"TranscriptInterim","data"}` | All text since the last endpoint, may still change |
+| from service | `{"type":"TranscriptText","data"}` | The same, settled |
+| from service | `{"type":"TranscriptEndpoint"}` | The text so far is final |
+| from service | `{"type":"TranscriptStreamEnd","outcome","complete"}` | Last frame. `outcome` was `ok`, or `empty` for silence. The service then closes with code 1000 |
+| from service | `{"type":"TranscriptError","error_code"}` | Known from the clients' code, not seen live |
+
+- `forward_interims=typed` gives the frames above. With `forward_interims=true` interim text also arrives as `TranscriptText`, and without the parameter only the final text arrives.
+- `language` did not restrict recognition: Vietnamese sent as `en` and English sent as `vi` were both transcribed in the language spoken, and `xx` was accepted.
+- In every run the service sent one endpoint, after `CloseStream`, even across pauses of 2 and 25 seconds in the speech.
+
 ## Checking a host
 
 Build the simulator and point the harness at it instead of `claude`:

@@ -114,6 +114,8 @@ pub mod agent;
 pub mod auth;
 pub mod background;
 pub mod compaction;
+#[cfg(feature = "dictation")]
+pub mod dictation;
 pub mod fs_events;
 pub mod hibernate;
 pub mod hooks;

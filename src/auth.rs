@@ -102,4 +102,96 @@ impl ClaudeAuth<'_> {
         }
         Ok(())
     }
+
+    /// The access token of the claude.ai login the CLI stored, for
+    /// [`dictation`](crate::dictation).
+    ///
+    /// Reads the CLI's own store and never changes it: the login keychain on
+    /// macOS, else `.credentials.json` in the CLI's configuration folder. An
+    /// expired token is an error, as only the CLI may renew it: run any prompt
+    /// with the CLI, then call this again. macOS may ask the user to allow
+    /// access to the keychain. A `CLAUDE_CONFIG_DIR` profile on macOS keeps its
+    /// login under another keychain name and is not supported; pass its token
+    /// to [`AccessToken::new`](crate::dictation::AccessToken::new).
+    #[cfg(feature = "dictation")]
+    pub async fn access_token(&self) -> io::Result<crate::dictation::AccessToken> {
+        #[derive(serde::Deserialize)]
+        struct Store {
+            #[serde(rename = "claudeAiOauth")]
+            login: Option<Login>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Login {
+            access_token: String,
+            /// Milliseconds since the Unix epoch.
+            expires_at: u64,
+        }
+        let store = self.credential_store().await?;
+        // The parse error could quote the store's content.
+        let store: Store = serde_json::from_slice(&store)
+            .map_err(|_| io::Error::other("could not read the stored claude.ai login"))?;
+        let login = store.login.ok_or_else(no_login)?;
+        let now = std::time::UNIX_EPOCH.elapsed().map_err(io::Error::other)?;
+        if u128::from(login.expires_at) <= now.as_millis() {
+            return Err(io::Error::other(
+                "the stored claude.ai login has expired; use the CLI once to renew it",
+            ));
+        }
+        Ok(crate::dictation::AccessToken::new(login.access_token))
+    }
+
+    /// A variable as the CLI would see it.
+    #[cfg(feature = "dictation")]
+    fn var(&self, name: &str) -> Option<std::ffi::OsString> {
+        let set = self.0.env.iter().rev().find(|(key, _)| key == name);
+        match set {
+            Some((_, value)) => Some(value.into()),
+            None if self.0.clear_env => None,
+            None => std::env::var_os(name),
+        }
+        .filter(|value| !value.is_empty())
+    }
+
+    #[cfg(feature = "dictation")]
+    async fn credential_store(&self) -> io::Result<Vec<u8>> {
+        let missing = |name: &str| io::Error::other(format!("{name} is not set"));
+        let profile = self.var("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+        if cfg!(target_os = "macos") {
+            if profile.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "reading the login of a CLAUDE_CONFIG_DIR profile is not supported on macOS",
+                ));
+            }
+            // Other entries of this service can belong to older logins.
+            let user = self.var("USER").ok_or_else(|| missing("USER"))?;
+            let output = Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", "Claude Code-credentials", "-w", "-a"])
+                .arg(user)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            if output.status.success() {
+                return Ok(output.stdout);
+            }
+        }
+        let folder = match profile {
+            Some(folder) => folder,
+            None => {
+                let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                std::path::PathBuf::from(self.var(name).ok_or_else(|| missing(name))?).join(".claude")
+            }
+        };
+        match tokio::fs::read(folder.join(".credentials.json")).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(no_login()),
+            store => store,
+        }
+    }
+}
+
+#[cfg(feature = "dictation")]
+fn no_login() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "no stored claude.ai login")
 }

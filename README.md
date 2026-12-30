@@ -15,7 +15,7 @@ Install [Claude Code](https://code.claude.com/docs/en/overview). The SDK launche
 
 ```toml
 [dependencies]
-claude-code-agent = "0.18"
+claude-code-agent = "0.19"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 ```
@@ -212,6 +212,33 @@ Claude sometimes starts a new turn by itself, for example when a background comm
 A message sent with `Priority::Next` during a turn is taken in at the turn's next step. Add `with_quick_reply()` and Claude also answers it straight away, in one to three sentences and without tools, as `AgentEvent::QuickReply` (`message_uuid`, `text`). That message's own `prompt` stream and every `watch` stream yield it. Check `session.supports("quick_reply_v1")` first.
 
 `session.side_question(&SideQuestion::new("How is it going?"))` asks beside the conversation: a model call that sees the conversation but runs no tools answers it, the turn carries on, and neither the question nor the `SideAnswer` enters the conversation. A refusal is `SessionError::ControlError` with `code` `side_question_busy` or `side_question_cancelled`. See `examples/quick_reply.rs`.
+
+### Dictating a prompt
+
+> **Private and unsupported.** This uses the transcription service behind Claude Code's own voice dictation, with the user's claude.ai login. Anthropic does not document it for other programs. It can stop working in any release, and using it outside Claude Code may put the account at risk.
+
+Enable the `dictation` feature. The host records the sound and sends it as 16 kHz mono signed 16-bit PCM; the SDK never opens a microphone. The result is plain text to show, correct and send as an ordinary prompt.
+
+```rust
+use claude_code_agent::SessionOptions;
+use claude_code_agent::dictation::{self, DictationOptions, Transcript};
+
+let token = SessionOptions::default().auth().access_token().await?;
+let (audio, mut transcripts) = dictation::connect(&token, DictationOptions::new("vi")).await?;
+// While recording, from any task:  audio.send(chunk)?;  and at the end:  audio.finish();
+while let Some(transcript) = transcripts.next().await {
+    match transcript? {
+        Transcript::Interim(text) => show_draft(&text),  // replaces the previous draft
+        Transcript::Final(text) => prompt.push_str(&text),
+    }
+}
+```
+
+- `access_token()` reads the login the CLI stored and never renews or changes it. If it has expired, use the CLI once.
+- The language is a hint. English (`en`) and Vietnamese (`vi`) were checked; the service does not reject a code it does not know.
+- Building the feature needs a C compiler, for its TLS library. It trusts the certificates installed on the system.
+
+`examples/dictation.rs` transcribes a WAV file.
 
 ### Messages from other sessions
 
