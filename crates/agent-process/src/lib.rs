@@ -1,6 +1,6 @@
-//! Process ownership for SDKs that drive a CLI over JSON lines: spawn it, read
-//! and write its stdio, end its whole process tree, and hand it to another
-//! process across an `exec`.
+//! Process ownership for SDKs that drive a CLI over JSON lines, or a program of
+//! their own over binary frames: spawn it, read and write its stdio, end its
+//! whole process tree, and hand it to another process across an `exec`.
 //!
 //! [`spawn`] (or [`adopt`], or [`Process::from_streams`]) gives a [`Process`];
 //! [`Process::start`] splits it into a [`Supervisor`], a [`LineWriter`] and a

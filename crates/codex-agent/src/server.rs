@@ -154,8 +154,8 @@ impl Shared {
 async fn read(shared: Arc<Shared>, mut reader: LineReader, done: watch::Sender<bool>) {
     loop {
         match reader.next().await {
-            Ok(Next::Line(line)) if line.trim().is_empty() => {}
-            Ok(Next::Line(line)) => shared.take(&line),
+            Ok(Next::Item(line)) if line.trim().is_empty() => {}
+            Ok(Next::Item(line)) => shared.take(&line),
             Ok(Next::Eof | Next::Detached) => break,
             Err(error) => {
                 tracing::warn!(%error, "reading the app-server failed");

@@ -49,7 +49,7 @@ pub struct Supervisor {
 }
 
 impl Process {
-    /// Start the writer and watchdog tasks. `max_line` bounds one stdout line;
+    /// Start the writer and watchdog tasks. `max_line` bounds one stdout line or frame;
     /// `close_grace` is how long [`Supervisor::close`] waits after closing
     /// stdin and after each signal. Needs a Tokio runtime.
     pub fn start(self, max_line: Option<usize>, close_grace: Duration) -> (Supervisor, LineWriter, LineReader) {
@@ -76,10 +76,7 @@ impl Process {
         let writer = tokio::spawn(async move {
             let mut w = BufWriter::new(stdin);
             while let Some(Outbound { bytes, _budget }) = stdin_rx.recv().await {
-                if w.write_all(&bytes).await.is_err()
-                    || w.write_all(b"\n").await.is_err()
-                    || w.flush().await.is_err()
-                {
+                if w.write_all(&bytes).await.is_err() || w.flush().await.is_err() {
                     break;
                 }
             }

@@ -2220,7 +2220,7 @@ async fn read_loop(mut lines: LineReader, reader: Reader) {
     let mut record = record.map(BufWriter::new);
     loop {
         let line = match lines.next().await {
-            Ok(Next::Line(line)) => line,
+            Ok(Next::Item(line)) => line,
             Ok(Next::Eof) => break,
             Ok(Next::Detached) => {
                 // The CLI and its turns go on, for whoever adopts it.

@@ -1,9 +1,9 @@
-//! JSON lines in and out of a process.
+//! JSON lines, or binary frames, in and out of a process.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{ExitInfo, lock};
@@ -16,6 +16,9 @@ const STDOUT_LINGER: Duration = Duration::from_millis(100);
 /// frames, but frames differ in size by orders of magnitude.
 const STDIN_QUEUE_BYTES: usize = 64 << 20;
 
+/// The length before a binary frame: a little-endian `u32`.
+const FRAME_LENGTH: usize = 4;
+
 /// Why a frame was not queued.
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
@@ -27,7 +30,8 @@ pub enum SendError {
     Json(#[from] serde_json::Error),
 }
 
-/// A frame queued for stdin, with its share of the byte budget.
+/// What is queued for stdin, as it is written there, with its share of the
+/// byte budget.
 pub(crate) struct Outbound {
     pub(crate) bytes: Vec<u8>,
     pub(crate) _budget: tokio::sync::OwnedSemaphorePermit,
@@ -57,8 +61,9 @@ async fn enqueue<T: serde::Serialize>(
     let share = u32::try_from(size.0.min(STDIN_QUEUE_BYTES)).unwrap_or(u32::MAX);
     let _budget = budget.clone().acquire_many_owned(share).await.map_err(|_| SendError::Closed)?;
     let slot = tx.reserve().await.map_err(|_| SendError::Closed)?;
-    let mut bytes = Vec::with_capacity(size.0);
+    let mut bytes = Vec::with_capacity(size.0.saturating_add(1));
     serde_json::to_writer(&mut bytes, msg)?;
+    bytes.push(b'\n');
     slot.send(Outbound { bytes, _budget });
     Ok(())
 }
@@ -85,6 +90,21 @@ impl LineWriter {
         enqueue(&tx, &self.budget, msg).await
     }
 
+    /// Queue `frame` as it is, behind its length. A closed stdin is a
+    /// `BrokenPipe` error, a frame longer than its length can say an
+    /// `InvalidInput`.
+    pub async fn send_frame(&self, frame: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let closed = || Error::from(ErrorKind::BrokenPipe);
+        let tx = lock(&self.tx).clone().ok_or_else(closed)?;
+        let length = u32::try_from(frame.len()).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let share = u32::try_from(frame.len().min(STDIN_QUEUE_BYTES)).unwrap_or(u32::MAX);
+        let _budget = self.budget.clone().acquire_many_owned(share).await.map_err(|_| closed())?;
+        let slot = tx.reserve().await.map_err(|_| closed())?;
+        slot.send(Outbound { bytes: [&length.to_le_bytes()[..], frame].concat(), _budget });
+        Ok(())
+    }
+
     /// A handle that does not keep stdin open.
     pub fn downgrade(&self) -> WeakLineWriter {
         WeakLineWriter { tx: lock(&self.tx).as_ref().map(mpsc::Sender::downgrade), budget: self.budget.clone() }
@@ -105,19 +125,39 @@ impl WeakLineWriter {
     }
 }
 
-/// What [`LineReader::next`] found.
-pub enum Next {
-    /// One line, without its newline.
-    Line(String),
+/// What [`LineReader::next`] or [`LineReader::next_frame`] found.
+pub enum Next<T = String> {
+    /// One line without its newline, or one frame without its length.
+    Item(T),
     /// The output ended.
     Eof,
     /// The supervisor stopped the reader, to hand the process over or because it is gone.
     Detached,
 }
 
+type Stdout = Box<dyn AsyncRead + Unpin + Send>;
+
+/// What stdout is taken apart into.
+trait Item: Sized {
+    /// The next one; `None` at EOF. Cancel safe: what was read of it stays in `lines`.
+    fn next(lines: &mut LossyLines<Stdout>) -> impl Future<Output = std::io::Result<Option<Self>>> + Send;
+}
+
+impl Item for String {
+    fn next(lines: &mut LossyLines<Stdout>) -> impl Future<Output = std::io::Result<Option<Self>>> + Send {
+        lines.next_line()
+    }
+}
+
+impl Item for Vec<u8> {
+    fn next(lines: &mut LossyLines<Stdout>) -> impl Future<Output = std::io::Result<Option<Self>>> + Send {
+        lines.next_frame()
+    }
+}
+
 /// The reading side of a process's stdout.
 pub struct LineReader {
-    lines: LossyLines<Box<dyn AsyncRead + Unpin + Send>>,
+    lines: LossyLines<Stdout>,
     /// The recorded exit, after which stdout is read only while data keeps coming.
     exit: watch::Receiver<Option<ExitInfo>>,
     exited: bool,
@@ -129,7 +169,7 @@ pub struct LineReader {
 
 impl LineReader {
     pub(crate) fn new(
-        stdout: Box<dyn AsyncRead + Unpin + Send>,
+        stdout: Stdout,
         max_line: Option<usize>,
         exit: watch::Receiver<Option<ExitInfo>>,
         stop: watch::Receiver<bool>,
@@ -141,13 +181,23 @@ impl LineReader {
 
     /// The next line. A line over the size limit is an `InvalidData` error.
     pub async fn next(&mut self) -> std::io::Result<Next> {
+        self.read().await
+    }
+
+    /// The next binary frame, as [`LineWriter::send_frame`] writes them: the
+    /// process writes the same. One over the size limit is an `InvalidData`
+    /// error, and an output that ends inside one an `UnexpectedEof`.
+    pub async fn next_frame(&mut self) -> std::io::Result<Next<Vec<u8>>> {
+        self.read().await
+    }
+
+    async fn read<T: Item>(&mut self) -> std::io::Result<Next<T>> {
         loop {
             if self.stopped {
                 return Ok(Next::Detached);
             }
-            // `next_line` is cancel safe: a partly read line stays buffered.
             let next = if self.exited {
-                match tokio::time::timeout(STDOUT_LINGER, self.lines.next_line()).await {
+                match tokio::time::timeout(STDOUT_LINGER, T::next(&mut self.lines)).await {
                     Ok(next) => next,
                     Err(_) => {
                         tracing::debug!("process exited but stdout is held open; stopping the reader");
@@ -156,7 +206,7 @@ impl LineReader {
                 }
             } else {
                 tokio::select! {
-                    next = self.lines.next_line() => next,
+                    next = T::next(&mut self.lines) => next,
                     _ = self.exit.wait_for(Option::is_some) => {
                         self.exited = true;
                         continue;
@@ -171,7 +221,7 @@ impl LineReader {
                 }
             };
             return Ok(match next? {
-                Some(line) => Next::Line(line),
+                Some(item) => Next::Item(item),
                 None => Next::Eof,
             });
         }
@@ -207,7 +257,6 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
     /// The next line without its `\n` / `\r\n`; `None` at EOF. Cancel safe:
     /// bytes of a partly read line stay in `self.line`.
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        use tokio::io::AsyncReadExt;
         let mut eof = false;
         while !self.skipping {
             // One byte past the limit tells a line of exactly `limit` bytes
@@ -258,6 +307,34 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
         Ok(Some(String::from_utf8(line).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
     }
 
+    /// The next binary frame without its length; `None` at EOF. Cancel safe:
+    /// a partly read frame stays in `self.line`, its length included.
+    async fn next_frame(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::{Error, ErrorKind};
+        loop {
+            let whole = match self.line.first_chunk::<FRAME_LENGTH>() {
+                Some(length) => {
+                    let length = usize::try_from(u32::from_le_bytes(*length)).unwrap_or(usize::MAX);
+                    if self.limit.is_some_and(|limit| length > limit) {
+                        return Err(Error::new(ErrorKind::InvalidData, "frame exceeds the size limit"));
+                    }
+                    let whole = length.saturating_add(FRAME_LENGTH);
+                    if self.line.len() >= whole {
+                        return Ok(Some(std::mem::take(&mut self.line).split_off(FRAME_LENGTH)));
+                    }
+                    whole
+                }
+                None => FRAME_LENGTH,
+            };
+            // Never past this frame, so `line` holds one at most.
+            let missing = whole - self.line.len();
+            self.line.reserve(missing.min(64 << 10));
+            if (&mut self.inner).take(missing as u64).read_buf(&mut self.line).await? == 0 {
+                return if self.line.is_empty() { Ok(None) } else { Err(ErrorKind::UnexpectedEof.into()) };
+            }
+        }
+    }
+
     /// Whether no read bytes are waiting in the buffer.
     fn buffered_is_empty(&self) -> bool {
         self.inner.buffer().is_empty()
@@ -277,6 +354,38 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
 #[cfg(test)]
 mod line_tests {
     use super::LossyLines;
+
+    /// Every place where a frame can be cut between two reads, or two hosts.
+    #[tokio::test]
+    async fn a_frame_is_whole_wherever_it_was_cut() -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let frame = |body: &[u8]| [&u32::try_from(body.len()).unwrap_or(0).to_le_bytes()[..], body].concat();
+        let bodies = [&b"a\nb"[..], b"", b"last"];
+        let sent = bodies.map(frame).concat();
+        for cut in 0..=sent.len() {
+            let (first, rest) = sent.split_at(cut);
+            let (mut to, from) = tokio::io::duplex(64);
+            to.write_all(first).await?;
+            let mut before = LossyLines::new(from, None, false);
+            let mut got = vec![];
+            while let Ok(next) =
+                tokio::time::timeout(std::time::Duration::from_millis(1), before.next_frame()).await
+            {
+                got.extend(next?);
+            }
+            let unread = before.take_unread();
+            let mut after = LossyLines::new(std::io::Cursor::new(unread).chain(rest), None, false);
+            while let Some(next) = after.next_frame().await? {
+                got.push(next);
+            }
+            assert_eq!(got, bodies, "cut at {cut}");
+        }
+        let mut short = LossyLines::new(&sent[..5], None, false);
+        assert_eq!(short.next_frame().await.err().map(|e| e.kind()), Some(std::io::ErrorKind::UnexpectedEof));
+        let mut long = LossyLines::new(&sent[..], Some(2), false);
+        assert_eq!(long.next_frame().await.err().map(|e| e.kind()), Some(std::io::ErrorKind::InvalidData));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn long_lines_are_cut_or_refused() -> std::io::Result<()> {
