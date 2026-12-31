@@ -4,8 +4,11 @@ use serde_json::Value;
 /// A command or skill advertised by the CLI. Names omit the leading slash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommand {
+    /// The command's main name. Never empty.
     pub name: String,
+    /// Other names for the same command, also without the slash. Empty when it has none.
     pub aliases: Vec<String>,
+    /// The CLI's hint about the arguments, verbatim. Empty when it sent none.
     pub argument_hint: String,
     /// The human description without the CLI's source annotation.
     pub description: String,
