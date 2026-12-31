@@ -10,6 +10,28 @@ use crate::error::Error;
 use crate::protocol::{self, ServerNotification, ThreadItem, ThreadTokenUsage, TurnCompletedNotification};
 use crate::server::Server;
 
+/// Why a thread stopped accepting turns. Closing alone preserves resumable history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadEnd {
+    Closed,
+    Archived,
+    Deleted,
+}
+
+impl ServerNotification {
+    /// Identify a thread ending even between turns. Goal and realtime events
+    /// have separate lifetimes and do not end the conversation.
+    #[must_use]
+    pub fn thread_end(&self) -> Option<(&str, ThreadEnd)> {
+        match self {
+            Self::ThreadClosed(n) => Some((&n.thread_id, ThreadEnd::Closed)),
+            Self::ThreadArchived(n) => Some((&n.thread_id, ThreadEnd::Archived)),
+            Self::ThreadDeleted(n) => Some((&n.thread_id, ThreadEnd::Deleted)),
+            _ => None,
+        }
+    }
+}
+
 /// What a turn yields.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnEvent {
@@ -133,11 +155,12 @@ impl Turn {
                 return None;
             }
             match self.notifications.recv().await {
+                // Preserve the reason before ThreadGone even without turn/completed.
+                Some((_, notification)) if notification.thread_end().is_some() => {
+                    self.queued.push_back(Ok(TurnEvent::Notification(Box::new(notification))));
+                    self.end(Err(Error::ThreadGone));
+                }
                 Some((turn, notification)) if turn.as_deref() == Some(self.id.as_str()) => self.take(notification),
-                // Codex can drop `turn/completed` when it takes a thread away.
-                Some((_, ServerNotification::ThreadClosed(_)))
-                | Some((_, ServerNotification::ThreadArchived(_)))
-                | Some((_, ServerNotification::ThreadDeleted(_))) => self.end(Err(Error::ThreadGone)),
                 Some(_) => {}
                 None if self.server.is_open() => self.end(Err(Error::ThreadGone)),
                 None => {

@@ -1778,11 +1778,10 @@ impl Session {
     /// Whether the CLI offers slash command `/<name>`; none does with
     /// `SessionOptions::disable_slash_commands`. A CLI that sent no command
     /// list counts as offering it.
-    pub(crate) fn offers_command(&self, name: &str) -> bool {
-        match self.initialize_response().and_then(|r| r.get("commands")).and_then(|c| c.as_array()) {
-            Some(commands) => commands.iter().any(|c| c.get("name").and_then(|n| n.as_str()) == Some(name)),
-            None => true,
-        }
+    pub fn offers_command(&self, name: &str) -> bool {
+        self.initialize_response()
+            .and_then(crate::commands::SlashCommand::listed)
+            .is_none_or(|commands| commands.iter().any(|command| command.matches(name)))
     }
 
     pub(crate) fn can_reuse(&self) -> bool {

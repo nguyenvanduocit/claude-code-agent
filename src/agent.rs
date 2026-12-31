@@ -139,6 +139,21 @@ pub enum AgentEvent {
     Error(TurnError),
 }
 
+impl AgentEvent {
+    /// Conversation identity at this event, before a later frame can replace it.
+    /// A different id on the same stream (e.g. after /clear) starts fresh context.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&str> {
+        match self {
+            Self::System { data, .. } => data.get("session_id")?.as_str(),
+            Self::Done(result) => result.session_id.as_deref(),
+            Self::Error(error) => error.result.as_ref()?.session_id.as_deref(),
+            _ => None,
+        }
+        .filter(|id| !id.is_empty())
+    }
+}
+
 /// Outcome of a finished turn, from its `result` frame.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

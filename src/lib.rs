@@ -113,6 +113,7 @@
 pub mod agent;
 pub mod auth;
 pub mod background;
+pub mod commands;
 pub mod compaction;
 #[cfg(feature = "dictation")]
 pub mod dictation;
