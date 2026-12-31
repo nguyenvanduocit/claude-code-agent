@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!--
+    The social preview's disc, reduced to a mark: session, subagents, their Bash calls,
+    one call denied by a hook (red), and the playhead of a replay.
+    Arcs use pathLength=360, so stroke-dasharray and rotate() are plain degrees.
+  -->
+  <style>
+    svg { background: #ffb81c }
+    .arc { fill: none; stroke-width: 88 }
+    .spawn { stroke-width: 16 }
+    .session { stroke: #fff }
+    .agent { stroke: #7cc6ff }
+    .bash { stroke: #ffb81c }
+    .deny { stroke: #ff4f6d }
+    .later { stroke: #433985 }
+  </style>
+  <g transform="translate(512 512)">
+    <circle r="464" fill="#1b1446"/>
+    <g class="arc">
+      <circle class="later" r="180" pathLength="360" stroke-dasharray="150 210" transform="rotate(-60)"/>
+      <circle class="later" r="284" pathLength="360" stroke-dasharray="56 32 48 224" transform="rotate(-60)"/>
+      <circle class="later" r="388" pathLength="360" stroke-dasharray="34 326" transform="rotate(-42)"/>
+
+      <circle class="session" r="180" pathLength="360" stroke-dasharray="190 170" transform="rotate(110)"/>
+      <circle class="agent" r="284" pathLength="360" stroke-dasharray="86 274" transform="rotate(128)"/>
+      <circle class="agent" r="284" pathLength="360" stroke-dasharray="70 290" transform="rotate(230)"/>
+      <circle class="bash" r="388" pathLength="360" stroke-dasharray="56 304" transform="rotate(148)"/>
+      <circle class="deny" r="388" pathLength="360" stroke-dasharray="40 320" transform="rotate(250)"/>
+    </g>
+    <g class="spawn">
+      <path class="agent" d="M136 0H328" transform="rotate(129.6)"/>
+      <path class="agent" d="M136 0H328" transform="rotate(231.6)"/>
+      <path class="bash" d="M240 0H432" transform="rotate(149.2)"/>
+      <path class="deny" d="M240 0H432" transform="rotate(251.2)"/>
+    </g>
+    <path d="M0 0H480" transform="rotate(-60)" stroke="#ffb81c" stroke-width="22"/>
+    <circle r="98" fill="#ffb81c"/>
+    <circle r="26" fill="#1b1446"/>
+  </g>
+</svg>

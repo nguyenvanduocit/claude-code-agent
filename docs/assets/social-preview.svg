@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <!--
+    A Claude Code session drawn as a disc recording.
+    Time runs clockwise. Each ring is one level of the tree: session, subagents,
+    the Bash calls they make, and the child processes of those calls. Radial lines are spawns.
+    Left of the playhead has been replayed; the dim part is still to come.
+    Arcs use pathLength=360, so stroke-dasharray and rotate() are plain degrees.
+  -->
+  <style>
+    svg { background: #ffb81c }
+    text { font-family: Futura }
+    .name { font-weight: 700; font-size: 118px; letter-spacing: -3px; fill: #1b1446 }
+    .line { font-weight: 500; font-size: 40px; letter-spacing: -.4px; fill: #1b1446 }
+    .arc { fill: none; stroke-width: 42 }
+    .groove { fill: none; stroke: #2e2566; stroke-width: 1.5 }
+    .session { stroke: #fff }
+    .agent { stroke: #7cc6ff }
+    .bash { stroke: #ffb81c }
+    .child { stroke: #ffdf94 }
+    .deny { stroke: #ff4f6d }
+    .later { stroke: #433985 }
+    .spawn { stroke-width: 5 }
+    .label { font-weight: 500; font-size: 21px; fill: #1b1446 }
+    .label.on-ink { fill: #ff8fa1 }
+  </style>
+  <defs>
+    <path id="r1" d="M0-130A130 130 0 0 1 0 130A130 130 0 0 1 0-130"/>
+    <path id="r2" d="M0-182A182 182 0 0 1 0 182A182 182 0 0 1 0-182"/>
+    <path id="r3" d="M0-234A234 234 0 0 1 0 234A234 234 0 0 1 0-234"/>
+    <path id="r4" d="M0-286A286 286 0 0 1 0 286A286 286 0 0 1 0-286"/>
+  </defs>
+
+  <g transform="translate(985 370)">
+    <circle r="410" fill="#1b1446"/>
+    <g class="groove">
+      <circle r="104"/><circle r="156"/><circle r="208"/><circle r="260"/><circle r="312"/><circle r="398"/>
+    </g>
+
+    <!-- still to come: 30 to 185 degrees -->
+    <g fill="none" stroke-width="42" class="later">
+      <path d="M0-130A130 130 0 0 1 0 130A130 130 0 0 1 0-130" pathLength="360" stroke-dasharray="150 210" transform="rotate(30)"/>
+      <path d="M0-182A182 182 0 0 1 0 182A182 182 0 0 1 0-182" pathLength="360" stroke-dasharray="42 28 60 230" transform="rotate(30)"/>
+      <path d="M0-234A234 234 0 0 1 0 234A234 234 0 0 1 0-234" pathLength="360" stroke-dasharray="20 44 36 260" transform="rotate(44)"/>
+      <path d="M0-286A286 286 0 0 1 0 286A286 286 0 0 1 0-286" pathLength="360" stroke-dasharray="14 40 22 284" transform="rotate(58)"/>
+    </g>
+
+    <!-- replayed: 200 to 390 degrees -->
+    <g class="arc">
+      <path class="session" d="M0-130A130 130 0 0 1 0 130A130 130 0 0 1 0-130" pathLength="360" stroke-dasharray="190 170" transform="rotate(200)"/>
+      <path class="agent" d="M0-182A182 182 0 0 1 0 182A182 182 0 0 1 0-182" pathLength="360" stroke-dasharray="92 268" transform="rotate(218)"/>
+      <path class="agent" d="M0-182A182 182 0 0 1 0 182A182 182 0 0 1 0-182" pathLength="360" stroke-dasharray="68 292" transform="rotate(322)"/>
+      <path class="bash" d="M0-234A234 234 0 0 1 0 234A234 234 0 0 1 0-234" pathLength="360" stroke-dasharray="62 298" transform="rotate(236)"/>
+      <path class="child" d="M0-286A286 286 0 0 1 0 286A286 286 0 0 1 0-286" pathLength="360" stroke-dasharray="22 3 13 322" transform="rotate(250)"/>
+      <path class="deny" d="M0-234A234 234 0 0 1 0 234A234 234 0 0 1 0-234" pathLength="360" stroke-dasharray="46 314" transform="rotate(338)"/>
+    </g>
+
+    <!-- spawns -->
+    <g class="spawn">
+      <path class="agent" d="M0-109V-203" transform="rotate(218.8)"/>
+      <path class="agent" d="M0-109V-203" transform="rotate(322.8)"/>
+      <path class="bash" d="M0-161V-255" transform="rotate(236.6)"/>
+      <path class="child" d="M0-213V-307" transform="rotate(250.5)"/>
+      <path class="deny" d="M0-161V-255" transform="rotate(338.6)"/>
+    </g>
+
+    <!-- event stream -->
+    <g fill="none" stroke-width="44">
+      <path class="later" d="M0-355A355 355 0 0 1 0 355A355 355 0 0 1 0-355" pathLength="360" stroke-dasharray=".7 2.3 .7 1.1 .7 4 1.8 1.6 .7 3.1"/>
+      <path class="session" d="M0-355A355 355 0 0 1 0 355A355 355 0 0 1 0-355" pathLength="360" stroke-dasharray=".7 2.3 .7 1.1 .7 4 1.8 1.6 .7 3.1" mask="url(#played)"/>
+    </g>
+    <mask id="played" maskUnits="userSpaceOnUse" x="-420" y="-420" width="840" height="840">
+      <path d="M0-355A355 355 0 0 1 0 355A355 355 0 0 1 0-355" pathLength="360" stroke-dasharray="190 170" transform="rotate(200)" fill="none" stroke="#fff" stroke-width="60"/>
+    </mask>
+
+    <!-- labels -->
+    <g class="label">
+      <text transform="rotate(278)" dy="7"><textPath href="#r1">session</textPath></text>
+      <text transform="rotate(262)" dy="7"><textPath href="#r2">subagent</textPath></text>
+      <text transform="rotate(347)" dy="7"><textPath href="#r2">subagent</textPath></text>
+      <text transform="rotate(262)" dy="7"><textPath href="#r3">cargo test</textPath></text>
+      <text transform="rotate(342)" dy="7"><textPath href="#r3">denied by hook</textPath></text>
+    </g>
+
+    <!-- playhead and hub -->
+    <path d="M0 0V-420" transform="rotate(30)" stroke="#ffb81c" stroke-width="7"/>
+    <circle r="72" fill="#ffb81c"/>
+    <circle r="15" fill="#1b1446"/>
+  </g>
+
+  <g class="name">
+    <text x="75" y="180">claude-</text>
+    <text x="75" y="292">code-</text>
+    <text x="75" y="404">agent</text>
+  </g>
+  <g class="line">
+    <text x="80" y="496">A Rust SDK to run, watch</text>
+    <text x="80" y="546">and replay Claude Code</text>
+  </g>
+</svg>
